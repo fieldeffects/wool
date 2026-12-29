@@ -1,0 +1,558 @@
+/**
+ * @file src/wool_app.h
+ * @brief wool's run loop + headless mode. main.c includes this header.
+ *
+ * Modes:
+ *   wool                interactive (SDL3 window + Vulkan preview; falls
+ *                       back to the software overlay without a GPU)
+ *   wool --headless     no window: fixed-seed scene + trigger + checks +
+ *                       PPM captures (wool_headless.ppm at the blast peak,
+ *                       wool_headless_smoke.ppm late in the smoke)
+ *
+ * Debug hooks (env): WOOL_WIN=WxH, WOOL_LOG=<path>, WOOL_PROFILE=1,
+ *   WOOL_TEST_QUIT_AT=<frame>, WOOL_DUMP_FRAME=<path>, WOOL_MESH_SW=1,
+ *   WOOL_LOAD=<effect.scm>, WOOL_TRIGGER_AT=<sx,sy> (screen point, frame 5),
+ *   WOOL_EFFECT=<name> (save/load file name under <exe>/effects/).
+ */
+#pragma once
+
+#include "wool.h"
+
+/* --- PPM ---------------------------------------------------------------------------- */
+
+static inline int wool_write_ppm(const Frame* restrict f, const char* path) {
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return -1;
+    fprintf(fp, "P6\n%u %u\n255\n", f->width, f->height);
+    for (uint32_t i = 0; i < f->width * f->height; ++i) {
+        const uint32_t px = f->data[i];
+        const uint8_t rgb[3] = {
+            (uint8_t)((px >> 24) & 0xFF),
+            (uint8_t)((px >> 16) & 0xFF),
+            (uint8_t)((px >> 8) & 0xFF),
+        };
+        fwrite(rgb, 1, 3, fp);
+    }
+    fclose(fp);
+    return 0;
+}
+
+/* --- the interactive app ------------------------------------------------------------- */
+
+static inline int wool_run(uint32_t w, uint32_t h) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    WOOL_ERR("[wool] startup %ux%u\n", w, h);
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        WOOL_ERR("[wool] SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+#if defined(WOOL_RENDERER_OPENGL)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE;
+#if defined(WOOL_RENDERER_OPENGL)
+    flags |= SDL_WINDOW_OPENGL;
+#else
+    flags |= SDL_WINDOW_VULKAN;
+#endif
+    Wool ed;
+    memset(&ed, 0, sizeof ed);
+    ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
+    ed.light.ambient = 0.30f;
+    ed.light.intensity = 1.0f;
+    wool_materials_default(ed.mats);
+    ed.window = SDL_CreateWindow("wool — effect lab", (int)w, (int)h, flags);
+    WOOL_ERR("[wool] window: %s\n", ed.window ? "ok" : SDL_GetError());
+    if (!ed.window) { SDL_Quit(); return 1; }
+#if defined(WOOL_RENDERER_OPENGL)
+    SDL_GLContext glctx = SDL_GL_CreateContext(ed.window);
+    if (!glctx) { WOOL_ERR("[wool] GL context failed: %s\n", SDL_GetError()); SDL_DestroyWindow(ed.window); SDL_Quit(); return 1; }
+    SDL_GL_SetSwapInterval(1);
+#endif
+    wool_pump_events(&ed, 0);
+    {
+        int fw = 0, fh = 0;
+        SDL_GetWindowSizeInPixels(ed.window, &fw, &fh);
+        if (fw > 0 && fh > 0) { w = (uint32_t)fw; h = (uint32_t)fh; }
+    }
+    wool_build_ui(&ed, w, h);
+    WOOL_ERR("[wool] build_ui returned\n");
+    effect_defaults(&ed.fx);
+    snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
+    wool_noise_load(&ed);
+    wool_scene_build(&ed);
+    {
+        const char* env = getenv("WOOL_LOAD");
+        if (env && env[0]) wool_fx_load(&ed, env);
+    }
+    if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
+        WOOL_ERR("[wool] failed to initialize renderer backend\n");
+        SDL_DestroyWindow(ed.window);
+        SDL_Quit();
+        return 1;
+    }
+    WOOL_ERR("[wool] renderer_init ok (%ux%u)\n", w, h);
+    wool_upload_all(&ed);
+
+    g_sw_wool = &ed;
+#if defined(WOOL_RENDERER_VULKAN)
+    const bool force_sw = getenv("WOOL_MESH_SW") != nullptr;
+    if (!force_sw && preview_gpu_init(&ed.gpu, &ed.renderer, w, h)) {
+        ed.use_gpu = true;
+        WOOL_ERR("[wool] preview GPU path ready (Vulkan, MSAA x%d)\n", (int)ed.renderer.msaa_samples);
+    } else {
+        ed.use_gpu = false;
+        WOOL_ERR("[wool] preview GPU path unavailable — software overlay\n");
+    }
+    if (!ed.use_gpu) wool_viewport_mesh_sw = wool_sw_overlay;
+#else
+    wool_viewport_mesh_sw = wool_sw_overlay;
+#endif
+
+    int refresh = 60;
+    {
+        SDL_DisplayID disp = SDL_GetDisplayForWindow(ed.window);
+        const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(disp);
+        if (dm && dm->refresh_rate > 0.0f) refresh = (int)dm->refresh_rate + 0.5f;
+    }
+    const double frame_interval = 1.0 / (double)refresh;
+    double next_frame = wool_now() + frame_interval;
+    double fps_t0 = wool_now();
+    int fps_frames = 0;
+    int frame_no = 0;
+
+    while (!ed.quit) {
+        WOOL_FRAME_MARK();
+        const double iter_t0 = wool_now();
+        (void)iter_t0;
+#if defined(WOOL_PERF)
+        double pf_pump = 0, pf_mid = 0, pf_draw = 0, pf_fx = 0, pf_begin = 0, pf_upload = 0, pf_mesh = 0, pf_pass = 0, pf_present = 0;
+        const double pump_t0 = wool_now();
+#endif
+        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active;
+        if (had_work) {
+            const double wait = next_frame - wool_now();
+            wool_pump_events(&ed, wait > 0.0 ? (int)(wait * 1000.0) + 1 : 0);
+        } else {
+            wool_pump_events(&ed, 100);
+        }
+#if defined(WOOL_PERF)
+        pf_pump = (wool_now() - pump_t0) * 1e3;
+        const double mid_t0 = wool_now();
+#endif
+        wool_apply_pending_resize(&ed);
+        wool_poll_sidebar(&ed);
+        wool_poll_rack(&ed);
+        wool_sync_readouts(&ed);
+        {
+            WOOL_ZONE("effect_step");
+#if defined(WOOL_PERF)
+            const double fx_t0 = wool_now();
+#endif
+            wool_effect_step(&ed, (float)frame_interval);
+            WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+            pf_fx = (wool_now() - fx_t0) * 1e3;
+#endif
+        }
+        field_new_frame(ed.field);
+        ++frame_no;
+        {
+            const char* qa = getenv("WOOL_TEST_QUIT_AT");
+            if (qa && frame_no == atoi(qa)) ed.quit = true;
+        }
+        if (frame_no == 5) {
+            const char* ta = getenv("WOOL_TRIGGER_AT");
+            if (ta) {
+                int cx = 0, cy = 0;
+                if (sscanf(ta, "%d,%d", &cx, &cy) == 2) {
+                    WoolHit hit;
+                    if (wool_pick_at(&ed, cx, cy, &hit)) wool_trigger(&ed, hit.px, hit.py, hit.pz);
+                }
+            }
+        }
+        const bool active = ed.input_dirty || ed.field->repaint || ed.play.active;
+        ed.input_dirty = false;
+        if (!active) {
+            fps_frames = 0;
+            fps_t0 = wool_now();
+            continue;
+        }
+        const bool scene = ed.field->repaint;
+        double t_draw = 0;
+        if (scene) {
+            WOOL_ZONE("field_draw_scene");
+            const double t0 = wool_now();
+            field_draw_scene(ed.field);
+            t_draw = wool_now() - t0;
+            WOOL_ZONE_END();
+        }
+#if defined(WOOL_PERF)
+        pf_mid = (wool_now() - mid_t0) * 1e3;
+        pf_draw = t_draw * 1e3;
+#endif
+        uint32_t image_index;
+        {
+            WOOL_ZONE("renderer_begin_frame");
+#if defined(WOOL_PERF)
+            const double pb0 = wool_now();
+#endif
+            const bool ok = renderer_begin_frame(&ed.renderer, &image_index);
+            WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+            pf_begin = (wool_now() - pb0) * 1e3;
+#endif
+            if (!ok) {
+                int fw2 = 0, fh2 = 0;
+                SDL_GetWindowSizeInPixels(ed.window, &fw2, &fh2);
+                if (fw2 > 0 && fh2 > 0) { ed.pending_w = (uint32_t)fw2; ed.pending_h = (uint32_t)fh2; }
+                wool_apply_pending_resize(&ed);
+                continue;
+            }
+        }
+        if (scene) {
+            WOOL_ZONE("upload_dirty");
+#if defined(WOOL_PERF)
+            const double pu0 = wool_now();
+#endif
+            wool_upload_dirty(&ed);
+            WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+            pf_upload = (wool_now() - pu0) * 1e3;
+#endif
+        }
+#if defined(WOOL_RENDERER_VULKAN)
+        if (ed.use_gpu) {
+            WOOL_ZONE("preview_gpu_frame");
+#if defined(WOOL_PERF)
+            const double pm0 = wool_now();
+#endif
+            ViewTrig vt;
+            wool_viewport_trig(ed.viewport, &vt);
+            WoolCam cam;
+            wool_cam_from_trig(&cam, &vt, ed.field->width, ed.field->height);
+            preview_gpu_frame(&ed.gpu, &ed.renderer, &cam, &ed.light, ed.points, ed.point_count,
+                              ed.mats, &ed.world_mesh, &ed.blast_mesh,
+                              effect_blast_radius_at(&ed.fx, &ed.play) > 0.0f,
+                              &ed.fx, &ed.play, ed.sparks,
+                              ed.smoke_inited && ed.fx.smoke.enabled && ed.play.active ? &ed.smoke : nullptr,
+                              (uint32_t)(ed.viewport_node - ed.field->node));
+            WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+            pf_mesh = (wool_now() - pm0) * 1e3;
+#endif
+        }
+#endif
+        {
+            WOOL_ZONE("render_pass");
+#if defined(WOOL_PERF)
+            const double pp0 = wool_now();
+#endif
+            renderer_begin_render(&ed.renderer, image_index);
+            renderer_draw_layer(&ed.renderer, R_LAYER_BG);
+            renderer_draw_layer(&ed.renderer, R_LAYER_NG);
+#if defined(WOOL_RENDERER_VULKAN)
+            if (ed.use_gpu)
+                preview_gpu_draw(&ed.gpu, &ed.renderer,
+                                 (uint32_t)(ed.viewport_node - ed.field->node));
+#endif
+            renderer_draw_layer(&ed.renderer, R_LAYER_FG);
+            renderer_draw_layer(&ed.renderer, R_LAYER_TL);
+            if (ed.field->staging)
+                renderer_draw_layer(&ed.renderer, R_LAYER_ST);
+            WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+            pf_pass = (wool_now() - pp0) * 1e3;
+#endif
+        }
+        {
+            WOOL_ZONE("present");
+#if defined(WOOL_PERF)
+            const double pr0 = wool_now();
+#endif
+            renderer_end_frame(&ed.renderer, image_index);
+            WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+            pf_present = (wool_now() - pr0) * 1e3;
+#endif
+            if (frame_no == 1)
+                WOOL_ERR("[wool] first frame presented\n");
+        }
+        next_frame = wool_now() + frame_interval;
+        ++fps_frames;
+        {
+            const double now = wool_now();
+            if (now - fps_t0 >= 0.5) {
+                char buf[64];
+                const double fps = (double)fps_frames / (now - fps_t0);
+                snprintf(buf, sizeof buf, "FPS %.0f", fps);
+                if (ed.fps_box) field_set_text_data(ed.fps_box, buf);
+                snprintf(buf, sizeof buf, "TRIS %u FX %s SMK %.0f", ed.world_mesh.tri_count,
+                         ed.play.active ? "ON" : "--",
+                         ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0);
+                if (ed.stats_box) field_set_text_data(ed.stats_box, buf);
+                if (ed.sc_name) field_set_text_data(ed.sc_name, ed.effect_name);
+#if defined(WOOL_RENDERER_VULKAN)
+                const int gpu_flag = (int)ed.use_gpu;
+#else
+                const int gpu_flag = 0;
+#endif
+                WOOL_LOG("[stats] FPS %.0f  TRIS %u  FX %s  SMOKE-MASS %.1f  GPU %d\n",
+                         fps, ed.world_mesh.tri_count, ed.play.active ? "ON" : "--",
+                         ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0, gpu_flag);
+                ed.field->repaint = true;
+                fps_frames = 0;
+                fps_t0 = now;
+            }
+        }
+        {
+            const char* p = getenv("WOOL_DUMP_FRAME");
+            if (p) {
+                Frame out;
+                field_frame_init(&out, ed.field->width, ed.field->height);
+                field_composite(ed.field, &out, 0, 0);
+                if (wool_write_ppm(&out, p) == 0)
+                    WOOL_ERR("[wool] dumped frame to %s\n", p);
+                field_frame_flush(&out);
+            }
+#if defined(WOOL_RENDERER_VULKAN)
+            /* WOOL_DUMP_GPU=<path>: read back the PRESENTED swapchain image (the
+             * field-layer dump above can never show the GPU mesh overlay). */
+            const char* gp = getenv("WOOL_DUMP_GPU");
+            if (gp && ed.use_gpu) {
+                RendererContext* rc = &ed.renderer;
+                VkDevice dev = rc->device;
+                const uint32_t iw = rc->swapchain_extent.width, ih = rc->swapchain_extent.height;
+                VkBuffer rb = VK_NULL_HANDLE; VkDeviceMemory rbm = VK_NULL_HANDLE; void* rmap = nullptr;
+                VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    .size = (VkDeviceSize)iw * ih * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+                if (vkCreateBuffer(dev, &bi, nullptr, &rb) == VK_SUCCESS) {
+                    VkMemoryRequirements mr;
+                    vkGetBufferMemoryRequirements(dev, rb, &mr);
+                    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                        .allocationSize = mr.size,
+                        .memoryTypeIndex = vk_find_memory_type(rc->physical_device, mr.memoryTypeBits,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+                    if (ai.memoryTypeIndex != UINT32_MAX &&
+                        vkAllocateMemory(dev, &ai, nullptr, &rbm) == VK_SUCCESS &&
+                        vkBindBufferMemory(dev, rb, rbm, 0) == VK_SUCCESS &&
+                        vkMapMemory(dev, rbm, 0, mr.size, 0, &rmap) == VK_SUCCESS) {
+                        VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                            .commandPool = rc->command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+                        VkCommandBuffer c2;
+                        if (vkAllocateCommandBuffers(dev, &cai, &c2) == VK_SUCCESS) {
+                            vkBeginCommandBuffer(c2, &(VkCommandBufferBeginInfo){ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+                            VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .image = rc->swapchain_images[image_index],
+                                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+                            vkCmdPipelineBarrier(c2, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                            VkBufferImageCopy rg = { .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0,
+                                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                                .imageOffset = { 0, 0, 0 }, .imageExtent = { iw, ih, 1 } };
+                            vkCmdCopyImageToBuffer(c2, rc->swapchain_images[image_index],
+                                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &rg);
+                            b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = 0;
+                            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                            b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                            vkCmdPipelineBarrier(c2, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                            vkEndCommandBuffer(c2);
+                            vkQueueSubmit(rc->graphics_queue, 1, &(VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                .commandBufferCount = 1, .pCommandBuffers = &c2 }, VK_NULL_HANDLE);
+                            vkQueueWaitIdle(rc->graphics_queue);
+                            vkFreeCommandBuffers(dev, rc->command_pool, 1, &c2);
+                            FILE* fp = fopen(gp, "wb");
+                            if (fp) {
+                                fprintf(fp, "P6\n%u %u\n255\n", iw, ih);
+                                const uint8_t* px = (const uint8_t*)rmap;
+                                for (uint32_t i = 0; i < iw * ih; ++i)
+                                    fwrite(&px[i * 4], 1, 3, fp);
+                                fclose(fp);
+                                WOOL_ERR("[wool] dumped swapchain image to %s\n", gp);
+                            }
+                        }
+                        vkUnmapMemory(dev, rbm);
+                    }
+                    vkDestroyBuffer(dev, rb, nullptr);
+                    vkFreeMemory(dev, rbm, nullptr);
+                }
+            }
+#endif
+        }
+#if defined(WOOL_PERF)
+        WOOL_PERF_LOG("[perf] frame %d: %.1fms total | pump %.1f mid %.1f fx %.1f draw %.1f begin %.1f upload %.1f mesh %.1f pass %.1f present %.1f",
+                      frame_no, (wool_now() - iter_t0) * 1e3,
+                      pf_pump, pf_mid, pf_fx, pf_draw, pf_begin, pf_upload, pf_mesh, pf_pass, pf_present);
+#endif
+        if (getenv("WOOL_PROFILE") && frame_no % 30 == 1)
+            WOOL_LOG("[prof] frame %d: draw %.1f ms  tris %u  smoke-mass %.1f\n",
+                     frame_no, t_draw * 1e3, ed.world_mesh.tri_count,
+                     ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0);
+    }
+
+#if defined(WOOL_RENDERER_VULKAN)
+    if (ed.use_gpu) preview_gpu_destroy(&ed.gpu, &ed.renderer);
+#endif
+    renderer_destroy(&ed.renderer);
+    fieldDestroyField(ed.field);
+    s7_free(ed.s7);
+    wmesh_free(&ed.world_mesh);
+    wmesh_free(&ed.blast_mesh);
+    wf_free(&ed.world);
+    noisevol_free(&ed.noise);
+    if (ed.smoke_inited) smoke_free(&ed.smoke);
+    free(ed.sparks);
+    free(ed.zbuf);
+    SDL_DestroyWindow(ed.window);
+    SDL_Quit();
+    return 0;
+}
+
+/* --- headless ------------------------------------------------------------------------ */
+
+static int g_fail_count = 0;
+#define CHECK(cond, ...) do { \
+    if (cond) { printf("  ok: " __VA_ARGS__); printf("\n"); } \
+    else { ++g_fail_count; printf("  FAIL: " __VA_ARGS__); printf("\n"); } \
+} while (0)
+
+static inline int wool_headless(uint32_t w, uint32_t h) {
+    Wool ed;
+    memset(&ed, 0, sizeof ed);
+    ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
+    ed.light.ambient = 0.30f;
+    ed.light.intensity = 1.0f;
+    wool_materials_default(ed.mats);
+    WOOL_ERR("[headless] build UI (%ux%u)\n", w, h);
+    wool_build_ui(&ed, w, h);
+    effect_defaults(&ed.fx);
+    snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
+    wool_noise_load(&ed);
+    wool_scene_build(&ed);
+    g_sw_wool = &ed;
+    wool_viewport_mesh_sw = wool_sw_overlay;
+
+    CHECK(ed.viewport && ed.sc_trig && ed.stats_box && ed.lt_int_curve && ed.sm_emi_curve,
+          "init.scm published all handles");
+    {
+        uint32_t seen[512];
+        uint32_t nseen = 0;
+        bool dup = false, badmt = false;
+        for (uint32_t n = 1; n < ed.field->nodes && !dup; ++n)
+            for (uint32_t i = 0; i < ed.field->node[n].entities; ++i) {
+                const uint32_t u = ed.field->node[n].at[i].uid;
+                if (!u) continue;
+                const uint32_t mt = u >> 24;
+                if (mt < 1 || mt > 8) badmt = true;
+                for (uint32_t k = 0; k < nseen; ++k)
+                    if (seen[k] == u) { dup = true; break; }
+                if (!dup && nseen < 512) seen[nseen++] = u;
+            }
+        CHECK(!dup && !badmt, "all %u entity UIDs unique with a valid mt-* byte (dup=%d badmt=%d)",
+              nseen, (int)dup, (int)badmt);
+    }
+    CHECK(ed.world_mesh.tri_count > 1000, "scene extracted: %u tris", ed.world_mesh.tri_count);
+    CHECK(ed.world_mesh.vert_count == ed.world_mesh.tri_count * 3, "6 verts per quad (2 tris)");
+
+    /* in-process effect table round-trip */
+    {
+        wf_mkdir("test-out");
+        CHECK(effect_save(&ed.fx, "test-out/headless_fx.scm"), "effect_save wrote test-out/headless_fx.scm");
+        Effect b;
+        effect_defaults(&b);
+        b.smoke.dissipation += 0.123f;
+        b.sparks.count += 7;
+        CHECK(effect_load(&b, "test-out/headless_fx.scm", ed.s7), "effect_load parsed the saved table");
+        CHECK(memcmp(&b, &ed.fx, sizeof(Effect)) == 0, "save->load round-trip is bit-identical");
+    }
+
+    /* fixed-seed scene determinism: rebuild and compare bytes */
+    {
+        WMesh m2;
+        wmesh_init(&m2);
+        WField f2;
+        const int32_t hx = (int32_t)ed.tg.size_x / 2, hy = (int32_t)ed.tg.size_y / 2;
+        wf_init(&f2, -hx, -hy, 0, ed.tg.size_x, ed.tg.size_y, 32);
+        wfield_scene_terrain(&f2, ed.tg);
+        if (ed.prop_on) {
+            char exedir[1024];
+            wool_exe_dir(exedir, sizeof exedir);
+            char path[1200];
+            snprintf(path, sizeof path, "%s%s", exedir, ed.prop_path);
+            (void)wfield_prop_load(&f2, path, -6, -6, 4, 3);
+        }
+        wfield_compute_sdf(&f2);
+        wfield_extract_sn(&f2, &m2);
+        const bool same = m2.vert_count == ed.world_mesh.vert_count &&
+                          memcmp(m2.v, ed.world_mesh.v,
+                                 (size_t)m2.vert_count * sizeof(WVertex)) == 0;
+        CHECK(same, "same seed -> byte-identical scene mesh (%u verts)", m2.vert_count);
+        wmesh_free(&m2);
+        wf_free(&f2);
+    }
+
+    /* drive frames imperatively: trigger at frame 10 at the viewport centre */
+    const int cx = (int)(ed.viewport->bounds.l + ed.viewport->bounds.r) / 2;
+    const int cy = (int)(ed.viewport->bounds.t + ed.viewport->bounds.b) / 2;
+    uint64_t mesh_px = 0, fx_px = 0;
+    int ppm_peak = 0, ppm_smoke = 0;
+    for (int frame = 0; frame < 200; ++frame) {   /* > smoke lifetime (3s) so the
+                                                       effect must expire */
+        if (frame == 10) {
+            WoolHit hit;
+            if (wool_pick_at(&ed, cx, cy, &hit)) wool_trigger(&ed, hit.px, hit.py, hit.pz);
+            else wool_trigger(&ed, 0.0f, 0.0f, 6.0f);
+            CHECK(ed.play.active, "triggered at frame 10 (origin %.1f %.1f %.1f)",
+                  ed.play.ox, ed.play.oy, ed.play.oz);
+        }
+        wool_poll_rack(&ed);
+        wool_sync_readouts(&ed);
+        wool_effect_step(&ed, 1.0f / 60.0f);
+        field_new_frame(ed.field);
+        field_draw_scene(ed.field);
+        if (frame == 30 || frame == 100) {
+            Frame out;
+            field_frame_init(&out, w, h);
+            field_composite(ed.field, &out, 0, 0);
+            uint64_t cnt = 0;
+            const uint32_t bg = vp_col_background;
+            for (uint32_t i = 0; i < out.width * out.height; ++i)
+                if (out.data[i] != bg && (out.data[i] & 0xFF) == 0xFF) ++cnt;
+            if (frame == 30) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
+            else { fx_px = cnt; ppm_smoke = wool_write_ppm(&out, "wool_headless_smoke.ppm"); }
+            field_frame_flush(&out);
+        }
+    }
+    CHECK(mesh_px > 20000, "scene+effect pixels rendered at the blast peak (%llu)",
+          (unsigned long long)mesh_px);
+    CHECK(fx_px > 20000, "scene pixels rendered late in the smoke (%llu)",
+          (unsigned long long)fx_px);
+    CHECK(ppm_peak == 0, "wrote wool_headless.ppm");
+    CHECK(ppm_smoke == 0, "wrote wool_headless_smoke.ppm");
+    CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
+          ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
+    CHECK(!ed.play.active, "effect expired after its lifetime");
+
+    WOOL_LOG("[headless] done: %d failures\n", g_fail_count);
+    const int rc = g_fail_count > 100 ? 100 : g_fail_count;
+    wmesh_free(&ed.world_mesh);
+    wmesh_free(&ed.blast_mesh);
+    wf_free(&ed.world);
+    noisevol_free(&ed.noise);
+    if (ed.smoke_inited) smoke_free(&ed.smoke);
+    free(ed.sparks);
+    free(ed.zbuf);
+    fieldDestroyField(ed.field);
+    s7_free(ed.s7);
+    return rc;
+}
