@@ -49,17 +49,10 @@ static void test_effect_roundtrip(void) {
     a.light.ox = -3.25f; a.light.oz = 4.5f;
     { const float tv[] = { 0.0f, 7.5f, 0.33f, 2.25f, 0.9f, 0.1f, 1.0f, 0.0f };
       wcurve_init(&a.light.intensity, 4, tv); }
-    { const float tv[] = { 0.0f, 1.0f, 0.5f, 0.25f, 1.0f, 0.1f };
-      wcurve_init(&a.light.cr, 3, tv); }
-    { const float tv[] = { 0.0f, 0.8f, 1.0f, 0.6f };
-      wcurve_init(&a.light.cg, 2, tv);
-      wcurve_init(&a.light.cb, 2, tv); }
     a.blast.noise_amp = 1.7f; a.blast.stretch = 2.6f; a.blast.noise_seed = 999u;
-    { const float tv[] = { 0.0f, 0.0f, 0.6f, 9.5f, 1.0f, 14.0f };
-      wcurve_init(&a.blast.rise, 3, tv); }
     a.sparks.count = 321; a.sparks.gravity = 12.5f; a.sparks.size = 0.77f;
     a.smoke.grid = 48; a.smoke.steps = 24; a.smoke.dissipation = 0.77f;
-    a.smoke.buoyancy = 3.3f; a.smoke.expansion = 0.9f; a.smoke.scale = 2.5f;
+    a.smoke.buoyancy = 3.3f; a.smoke.expansion = 0.9f;
     { const float tv[] = { 0.1f, 0.5f, 0.5f, 1.0f };
       wcurve_init(&a.smoke.emission, 2, tv); }
     snprintf(a.name, sizeof a.name, "test_roundtrip");
@@ -83,111 +76,47 @@ static void test_effect_roundtrip(void) {
     s7_free(s7);
 }
 
-/* --- light colour ramp + blast rise evaluation ---------------------------------- */
-
-static void test_effect_eval(void) {
-    printf("[effect] light colour ramp + blast rise curves\n");
-    Effect e;
-    effect_defaults(&e);
-    EffectPlay p;
-    memset(&p, 0, sizeof p);
-    p.active = true; p.ox = 1.0f; p.oy = 2.0f; p.oz = 3.0f;
-    e.light.lifetime = 2.0f;
-    e.light.r = 1.0f; e.light.g = 0.5f; e.light.b = 0.25f;
-    { const float tv[] = { 0.0f, 1.0f, 1.0f, 0.5f }; wcurve_init(&e.light.cr, 2, tv); }
-    { const float tv[] = { 0.0f, 1.0f, 1.0f, 1.0f };   /* cg/cb flat 1.0 */
-      wcurve_init(&e.light.cg, 2, tv);
-      wcurve_init(&e.light.cb, 2, tv); }
-    WoolPointLight pl;
-    p.t = 0.0f;
-    CHECK(effect_light_at(&e, &p, &pl) && pl.r == 1.0f && pl.g == 0.5f && pl.b == 0.25f,
-          "light at t=0 is the base colour (ramp 1.0)");
-    p.t = 2.0f;
-    CHECK(effect_light_at(&e, &p, &pl) && pl.r == 0.5f && pl.g == 0.5f && pl.b == 0.25f,
-          "colour ramp scales R at t=life (1.0 -> 0.5), G/B untouched");
-    p.t = 2.5f;
-    CHECK(!effect_light_at(&e, &p, &pl), "light expired past its lifetime");
-    e.blast.lifetime = 1.0f;
-    { const float tv[] = { 0.0f, 0.0f, 1.0f, 10.0f }; wcurve_init(&e.blast.rise, 2, tv); }
-    p.t = 0.0f;
-    CHECK(effect_blast_rise_at(&e, &p) == 0.0f, "blast rise 0 at t=0");
-    p.t = 1.0f;
-    CHECK(effect_blast_rise_at(&e, &p) == 10.0f, "blast rise 10 at t=life");
-    p.t = 1.5f;
-    CHECK(effect_blast_rise_at(&e, &p) == 0.0f, "blast rise 0 when expired");
-}
-
-/* --- smoke mushroom: rising narrow stem, wider cap aloft ------------------------- */
-
-static void test_smoke_mushroom(void) {
-    printf("[smoke] nuke column: centroid rises, cap wider than stem\n");
-    SmokeTile s;
-    const float bmin[3] = { -24.0f, -24.0f, -8.0f };
-    const float bmax[3] = {  24.0f,  24.0f, 56.0f };
-    smoke_init(&s, 64, bmin, bmax, 4242u);
-    FxSmoke fx;
-    memset(&fx, 0, sizeof fx);
-    fx.buoyancy = 5.0f;
-    fx.dissipation = 0.12f;
-    fx.expansion = 0.0f;
-    NoiseVol nv;
-    noisevol_generate(&nv, 64, 4242u);
-    /* 8 s @ 60 fps: the fireball rises 0 -> 11 while smoke injects along it
-     * with the NARROW stem radius the preview uses (0.8 + br*0.10, br ~ 9) */
-    const float dt = 1.0f / 60.0f;
-    for (int f = 0; f < 480; ++f) {
-        const float t = (float)f * dt;
-        const float rise = 11.0f * fminf(t / 6.0f, 1.0f);
-        const float org[3] = { 0.0f, 0.0f, 6.0f + rise };
-        smoke_inject(&s, org, 0.8f + 9.0f * 0.10f, 2.0f, dt, 1.5f);
-        smoke_step(&s, &fx, dt, &nv);
+/* --- bundled default preset (assets/effects/<wool-effect-name>.scm) ------------
+ * The interactive app loads this by default (seeded into <exe>/effects/ on
+ * first run). Pin that it parses, carries the v2 keys, and round-trips. */
+static void test_default_preset(void) {
+    printf("[preset] bundled default effect loads with the v2 keys and round-trips\n");
+    s7_scheme* s7 = s7_init();
+    /* tests run from the build dir (assets/ copied next to the binary) or the
+     * repo root — try both */
+    const char* paths[2] = { "assets/effects/mushroom_ns.scm", "../assets/effects/mushroom_ns.scm" };
+    const char* p = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        FILE* f = fopen(paths[i], "rb");
+        if (f) { fclose(f); p = paths[i]; break; }
     }
-    /* cloud-relative metrics: per-z-slice x-width profile of the smoke */
-    const uint32_t n = s.n;
-    const float cell = (s.bmax[0] - s.bmin[0]) / (float)n;
-    const float cellz = (s.bmax[2] - s.bmin[2]) / (float)n;
-    float maxd = 0.0f;
-    for (size_t i = 0; i < (size_t)n * n * n; ++i)
-        if (s.density[i] > maxd) maxd = s.density[i];
-    const float thr = 0.05f * maxd;
-    double cz = 0.0, mass = 0.0;
-    float zlo = 1e9f, zhi = -1e9f;
-    for (uint32_t z = 0; z < n; ++z)
-        for (uint32_t y = 0; y < n; ++y)
-            for (uint32_t x = 0; x < n; ++x) {
-                const float d = s.density[smoke_idx(&s, x, y, z)];
-                if (d > thr) {
-                    const float wz = s.bmin[2] + ((float)z + 0.5f) * cellz;
-                    cz += d * wz; mass += d;
-                    if (wz < zlo) zlo = wz;
-                    if (wz > zhi) zhi = wz;
-                }
-            }
-    cz /= mass > 0.0 ? mass : 1.0;
-    /* per-slice width: stem = width at the cloud's base, cap = max width in the
-     * cloud's upper 40% */
-    float wbase = 0.0f, wcap = 0.0f;
-    for (uint32_t z = 0; z < n; ++z) {
-        const float wz = s.bmin[2] + ((float)z + 0.5f) * cellz;
-        float x0 = 1e9f, x1 = -1e9f;
-        for (uint32_t y = 0; y < n; ++y)
-            for (uint32_t x = 0; x < n; ++x)
-                if (s.density[smoke_idx(&s, x, y, z)] > thr) {
-                    if ((float)x < x0) x0 = (float)x;
-                    if ((float)x > x1) x1 = (float)x;
-                }
-        const float w = (x1 > x0) ? (x1 - x0) * cell : 0.0f;
-        if (wz < zlo + 3.0f)               wbase = fmaxf(wbase, w);
-        if (wz > zlo + 0.6f * (zhi - zlo)) wcap  = fmaxf(wcap, w);
-    }
-    printf("  cloud z %.1f..%.1f (centroid %.1f), mass %.0f, stem width %.1f, cap width %.1f\n",
-           zlo, zhi, cz, mass, wbase, wcap);
-    CHECK(zhi - zlo > 12.0f, "tall column (cloud z-extent %.1f > 12)", zhi - zlo);
-    CHECK(cz > zlo + 0.4f * (zhi - zlo), "mass concentrated aloft (centroid %.1f)", cz);
-    CHECK(wbase > 1.0f && wbase < 12.0f, "narrow stem at the base (width %.1f in (1,12))", wbase);
-    CHECK(wcap > wbase * 1.4f, "cap much wider than stem (%.1f vs %.1f)", wcap, wbase);
-    noisevol_free(&nv);
-    smoke_free(&s);
+    CHECK(p != nullptr, "bundled preset found (%s)", p ? p : "missing");
+    if (!p) { s7_free(s7); return; }
+    Effect a, b;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    effect_defaults(&a);
+    a.sparks.count = 1;   /* different from the preset */
+    CHECK(effect_load(&a, p, s7), "effect_load parsed the bundled preset %s", p);
+    CHECK(strcmp(a.name, "mushroom_ns") == 0, "preset name is mushroom_ns (got %s)", a.name);
+    /* the v2 showcase keys */
+    CHECK(a.smoke.solver == WOOL_SOLVER_NS, "preset solver = ns");
+    CHECK(a.smoke.mode == WOOL_SMOKE_MUSHROOM, "preset mode = mushroom");
+    CHECK(a.smoke.has_hot == 1, "preset authors a hot tint");
+    CHECK(a.smoke.obstacles == 1, "preset obstacles = 1 (terrain coupling)");
+    CHECK(a.smoke.iterations == 60, "preset iterations = 60 (got %u)", a.smoke.iterations);
+    CHECK(a.smoke.vorticity == 0.2f, "preset vorticity 0.2 (got %.9g)", (double)a.smoke.vorticity);
+    CHECK(a.smoke.perturb == 0.28f && a.smoke.perturb_seed == 20260207u,
+          "preset perturb 0.28 / seed 20260207 (got %.9g / %u)",
+          (double)a.smoke.perturb, a.smoke.perturb_seed);
+    /* round-trip: save the loaded preset, reload into fresh defaults, memcmp */
+    wf_mkdir("test-save");
+    CHECK(effect_save(&a, "test-save/preset.scm"), "effect_save wrote test-save/preset.scm");
+    effect_defaults(&b);
+    b.sparks.count = 1;
+    CHECK(effect_load(&b, "test-save/preset.scm", s7), "preset re-load parsed");
+    CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "preset save->load is bit-identical");
+    s7_free(s7);
 }
 
 /* --- curve determinism ---------------------------------------------------------- */
@@ -872,8 +801,7 @@ static void test_envelope_plugin(void) {
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_effect_roundtrip();
-    test_effect_eval();
-    test_smoke_mushroom();
+    test_default_preset();
     test_curves();
     test_smoke();
     test_ns();

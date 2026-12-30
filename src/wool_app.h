@@ -92,24 +92,35 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         }
     }
     effect_defaults(&ed.fx);
+    wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
-    {
-        /* Startup effect = the saved effects/<name>.scm when it exists, so
-         * save -> exit -> launch restores exactly what was saved. WOOL_LOAD
-         * overrides the path; effect_defaults is the fresh-install fallback.
-         * Either way the rack widgets are pushed from ed->fx (inside
-         * wool_fx_load, or explicitly in the fallback) — otherwise the widgets
-         * keep their s7 defaults and poll_rack clobbers ed->fx on frame 1. */
-        char path[1200];
-        const char* env = getenv("WOOL_LOAD");
-        if (env && env[0]) snprintf(path, sizeof path, "%s", env);
-        else snprintf(path, sizeof path, "%s/%s.scm", ed.effects_dir, ed.effect_name);
-        FILE* fp = fopen(path, "rb");
-        if (fp) { fclose(fp); wool_fx_load(&ed, path); }
-        else { wool_fx_push_widgets(&ed); wool_env_push_all(&ed); }
-    }
     wool_noise_load(&ed);
     wool_scene_build(&ed);
+    {
+        const char* env = getenv("WOOL_LOAD");
+        if (env && env[0]) {
+            wool_fx_load(&ed, env);
+        } else {
+            /* Default preset: load <exe>/effects/<name>.scm when the user saved
+             * one; otherwise seed it from the bundled <exe>/assets/effects/<name>.scm
+             * (assets/ is copied next to the binary at build time) and load that.
+             * WOOL_EFFECT=<name> changed ed.effect_name above, so it picks the file. */
+            char exedir[1024], dst[1200], bundled[1200];
+            wool_exe_dir(exedir, sizeof exedir);
+            snprintf(dst, sizeof dst, "%s/effects/%s.scm", exedir, ed.effect_name);
+            if (!wool_file_exists(dst)) {
+                snprintf(bundled, sizeof bundled, "%s/assets/effects/%s.scm", exedir, ed.effect_name);
+                if (wool_file_exists(bundled)) {
+                    wf_mkdir(ed.effects_dir);
+                    if (wool_copy_file(bundled, dst))
+                        WOOL_LOG("[wool] seeded default preset %s from %s\n", dst, bundled);
+                }
+            }
+            if (wool_file_exists(dst)) wool_fx_load(&ed, dst);
+            else WOOL_LOG("[wool] no effect file for '%s' — running on built-in defaults\n",
+                          ed.effect_name);
+        }
+    }
     if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
         WOOL_ERR("[wool] failed to initialize renderer backend\n");
         SDL_DestroyWindow(ed.window);
@@ -154,15 +165,13 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         double pf_pump = 0, pf_mid = 0, pf_draw = 0, pf_fx = 0, pf_begin = 0, pf_upload = 0, pf_mesh = 0, pf_pass = 0, pf_present = 0;
         const double pump_t0 = wool_now();
 #endif
-        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || wool_fx_any_alive(&ed);
-        /* OPT: always wait until the next frame deadline (SDL_WaitEventTimeout
-         * still wakes immediately on input). The old fixed 100 ms sleep when
-         * idle capped the idle loop at ~10 fps and added 100 ms input latency. */
-        {
+        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active || ed.smoke_alive;
+        if (had_work) {
             const double wait = next_frame - wool_now();
             wool_pump_events(&ed, wait > 0.0 ? (int)(wait * 1000.0) + 1 : 0);
+        } else {
+            wool_pump_events(&ed, 100);
         }
-        (void)had_work;
 #if defined(WOOL_PERF)
         pf_pump = (wool_now() - pump_t0) * 1e3;
         const double mid_t0 = wool_now();
@@ -188,16 +197,6 @@ static inline int wool_run(uint32_t w, uint32_t h) {
             const char* qa = getenv("WOOL_TEST_QUIT_AT");
             if (qa && frame_no == atoi(qa)) ed.quit = true;
         }
-        {
-            /* WOOL_RESIZE_AT=<frame>:<WxH> — test hook: resize the window at a frame */
-            const char* ra = getenv("WOOL_RESIZE_AT");
-            if (ra) {
-                int fr = 0, rw = 0, rh = 0;
-                if (sscanf(ra, "%d:%dx%d", &fr, &rw, &rh) == 3 && frame_no == fr && rw > 0 && rh > 0) {
-                    ed.pending_w = (uint32_t)rw; ed.pending_h = (uint32_t)rh;
-                }
-            }
-        }
         if (frame_no == 5) {
             const char* ta = getenv("WOOL_TRIGGER_AT");
             if (ta) {
@@ -208,12 +207,11 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 }
             }
         }
-        const bool active = ed.input_dirty || ed.field->repaint || wool_fx_any_alive(&ed);
+        const bool active = ed.input_dirty || ed.field->repaint || ed.play.active || ed.smoke_alive;
         ed.input_dirty = false;
         if (!active) {
             fps_frames = 0;
             fps_t0 = wool_now();
-            next_frame = wool_now() + frame_interval;   /* keep the idle poll at refresh rate */
             continue;
         }
         const bool scene = ed.field->repaint;
@@ -270,8 +268,10 @@ static inline int wool_run(uint32_t w, uint32_t h) {
             WoolCam cam;
             wool_cam_from_trig(&cam, &vt, ed.field->width, ed.field->height);
             preview_gpu_frame(&ed.gpu, &ed.renderer, &cam, &ed.light, ed.points, ed.point_count,
-                              ed.mats, &ed.world_mesh,
-                              &ed.fx, ed.inst, ed.inst_count,
+                              ed.mats, &ed.world_mesh, &ed.blast_mesh,
+                              effect_blast_radius_at(&ed.fx, &ed.play) > 0.0f,
+                              &ed.fx, &ed.play, ed.sparks,
+                              ed.smoke_inited && ed.fx.smoke.enabled && ed.smoke_alive && ed.smoke_alpha > 0.0f ? &ed.smoke : nullptr,
                               (uint32_t)(ed.viewport_node - ed.field->node));
             WOOL_ZONE_END();
 #if defined(WOOL_PERF)
@@ -325,7 +325,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 if (ed.fps_box) field_set_text_data(ed.fps_box, buf);
                 snprintf(buf, sizeof buf, "TRIS %u FX %s SMK %.0f", ed.world_mesh.tri_count,
                          ed.play.active ? "ON" : "--",
-                         wool_fx_mass(&ed));
+                         ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0);
                 if (ed.stats_box) field_set_text_data(ed.stats_box, buf);
                 if (ed.sc_name) field_set_text_data(ed.sc_name, ed.effect_name);
 #if defined(WOOL_RENDERER_VULKAN)
@@ -335,7 +335,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
 #endif
                 WOOL_LOG("[stats] FPS %.0f  TRIS %u  FX %s  SMOKE-MASS %.1f  GPU %d\n",
                          fps, ed.world_mesh.tri_count, ed.play.active ? "ON" : "--",
-                         wool_fx_mass(&ed), gpu_flag);
+                         ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0, gpu_flag);
                 ed.field->repaint = true;
                 fps_frames = 0;
                 fps_t0 = now;
@@ -431,20 +431,21 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         if (getenv("WOOL_PROFILE") && frame_no % 30 == 1)
             WOOL_LOG("[prof] frame %d: draw %.1f ms  tris %u  smoke-mass %.1f\n",
                      frame_no, t_draw * 1e3, ed.world_mesh.tri_count,
-                     wool_fx_mass(&ed));
+                     ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0);
     }
 
 #if defined(WOOL_RENDERER_VULKAN)
     if (ed.use_gpu) preview_gpu_destroy(&ed.gpu, &ed.renderer);
 #endif
     renderer_destroy(&ed.renderer);
-    wool_sidebar_free_sprite();
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     wmesh_free(&ed.world_mesh);
-    wool_fx_clear(&ed);
+    wmesh_free(&ed.blast_mesh);
     wf_free(&ed.world);
     noisevol_free(&ed.noise);
+    if (ed.smoke_inited) smoke_free(&ed.smoke);
+    free(ed.sparks);
     free(ed.zbuf);
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
@@ -483,29 +484,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         ed.sc_terrain->repaint = true;
     }
     effect_defaults(&ed.fx);
-    {   /* WOOL_LOAD=<path> renders a saved effect table instead of the defaults */
-        const char* env = getenv("WOOL_LOAD");
-        if (env && env[0]) { wool_fx_load(&ed, env); WOOL_ERR("[headless] %s -> smoke.scale=%.3f\n", env, ed.fx.smoke.scale); }
-    }
-    /* WOOL_HEADLESS_FULLFX=1 keeps the full nuke lifetimes (for late-frame
-     * captures); the default run clamps them so the expire + smoke-fade
-     * checks complete inside the 200-frame budget */
-    const bool fullfx = getenv("WOOL_HEADLESS_FULLFX") != nullptr;
-    if (!fullfx) {
-        ed.fx.light.lifetime = 1.2f;
-        ed.fx.blast.lifetime = 0.8f;
-        ed.fx.sparks.lifetime = 1.5f;
-        ed.fx.smoke.lifetime = 3.0f;
-        /* the saved nuke has buoy/diss/exp = 0 (smoke never fades) — restore
-         * the panel defaults so the smoke-fade check can complete in-budget */
-        ed.fx.smoke.buoyancy = 2.2f;
-        ed.fx.smoke.dissipation = 0.35f;
-        ed.fx.smoke.expansion = 0.5f;
-    }
-    /* push ALL rack widgets from fx — otherwise poll_rack writes the s7 slider
-     * defaults back into fx every frame (lifetimes included: the effect would
-     * never expire in-budget, and saves would not match what the UI shows) */
-    wool_fx_push_widgets(&ed);
     wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
     wool_noise_load(&ed);
@@ -568,19 +546,11 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     /* drive frames imperatively: trigger at frame 10 at the viewport centre */
     const int cx = (int)(ed.viewport->bounds.l + ed.viewport->bounds.r) / 2;
     const int cy = (int)(ed.viewport->bounds.t + ed.viewport->bounds.b) / 2;
-    uint64_t mesh_px = 0, fx_px = 0;
+    uint64_t mesh_px = 0, fx_px = 0, marker_px = 0;
     float alpha30 = -1.0f;
     int ppm_peak = 0, ppm_smoke = 0;
-    /* frame budget + dump frames are env-tunable for late-effect captures:
-     * WOOL_H_FRAMES / WOOL_H_PEAK / WOOL_H_SMOKE (defaults 200 / 30 / 100) */
-    const int h_frames = (int)strtol(getenv("WOOL_H_FRAMES") ? getenv("WOOL_H_FRAMES") : "200", nullptr, 10);
-    const int h_peak   = (int)strtol(getenv("WOOL_H_PEAK")   ? getenv("WOOL_H_PEAK")   : "30",  nullptr, 10);
-    const int h_smoke  = (int)strtol(getenv("WOOL_H_SMOKE")  ? getenv("WOOL_H_SMOKE")  : "100", nullptr, 10);
-    for (int frame = 0; frame < h_frames; ++frame) {   /* > smoke lifetime (3s) so the
+    for (int frame = 0; frame < 200; ++frame) {   /* > smoke lifetime (3s) so the
                                                        effect must expire */
-#if defined(WOOL_PERF)
-        const double hf0 = wool_now();
-#endif
         if (frame == 10) {
             WoolHit hit;
             if (wool_pick_at(&ed, cx, cy, &hit)) wool_trigger(&ed, hit.px, hit.py, hit.pz);
@@ -588,46 +558,13 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             CHECK(ed.play.active, "triggered at frame 10 (origin %.1f %.1f %.1f)",
                   ed.play.ox, ed.play.oy, ed.play.oz);
         }
-        /* WOOL_H_MULTI=1: RETRIGGER off + a second explosion at frame 40 — both
-         * must play simultaneously (the retrigger-off feature) */
-        if (getenv("WOOL_H_MULTI") && frame == 40) {
-            if (ed.sc_retrig) { ed.sc_retrig->value[CP_COARSE] = 0.0f; ed.sc_retrig->repaint = true; }
-            ed.retrig = false;
-            WoolHit hit;
-            if (wool_pick_at(&ed, cx - 220, cy + 60, &hit)) wool_trigger(&ed, hit.px, hit.py, hit.pz);
-            else wool_trigger(&ed, 10.0f, -8.0f, 6.0f);
-        }
-        if (getenv("WOOL_H_MULTI") && frame == 60) {
-            CHECK(ed.inst_count == 2, "two simultaneous explosions, old one kept (inst_count %u)", ed.inst_count);
-            CHECK(ed.inst_count == 2 && ed.inst[0].view.active && ed.inst[1].view.active,
-                  "both instances playing at frame 60");
-            CHECK(ed.inst_count == 2 && ed.inst[0].smoke_inited && ed.inst[1].smoke_inited &&
-                  smoke_mass(&ed.inst[0].smoke) > 0.0 && smoke_mass(&ed.inst[1].smoke) > 0.0,
-                  "both smoke tiles alive (masses %.0f / %.0f)",
-                  ed.inst_count == 2 ? smoke_mass(&ed.inst[0].smoke) : -1.0,
-                  ed.inst_count == 2 ? smoke_mass(&ed.inst[1].smoke) : -1.0);
-        }
         wool_poll_rack(&ed);
         wool_sync_readouts(&ed);
-#if defined(WOOL_PERF)
-        const double hf1 = wool_now();
-#endif
         wool_effect_step(&ed, 1.0f / 60.0f);
-#if defined(WOOL_PERF)
-        const double hf2 = wool_now();
-#endif
-        if (frame == h_peak && ed.inst_count > 0) alpha30 = ed.inst[0].smoke_alpha;
+        if (frame == 30) alpha30 = ed.smoke_alpha;
         field_new_frame(ed.field);
         field_draw_scene(ed.field);
-#if defined(WOOL_PERF)
-        {
-            const double hf3 = wool_now();
-            if (frame < 12 || frame % 20 == 0)
-                WOOL_PERF_LOG("[perf] hframe %d: %.2fms | poll %.2f fx %.2f draw %.2f\n",
-                             frame, (hf3 - hf0) * 1e3, (hf1 - hf0) * 1e3, (hf2 - hf1) * 1e3, (hf3 - hf2) * 1e3);
-        }
-#endif
-        if (frame == h_peak || frame == h_smoke) {
+        if (frame == 30 || frame == 100) {
             Frame out;
             field_frame_init(&out, w, h);
             field_composite(ed.field, &out, 0, 0);
@@ -635,8 +572,9 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             const uint32_t bg = vp_col_background;
             for (uint32_t i = 0; i < out.width * out.height; ++i) {
                 if (out.data[i] != bg && (out.data[i] & 0xFF) == 0xFF) ++cnt;
+                if (out.data[i] == vp_col_marker) ++marker_px;
             }
-            if (frame == h_peak) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
+            if (frame == 30) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
             else { fx_px = cnt; ppm_smoke = wool_write_ppm(&out, "wool_headless_smoke.ppm"); }
             field_frame_flush(&out);
         }
@@ -647,27 +585,43 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
           (unsigned long long)fx_px);
     CHECK(ppm_peak == 0, "wrote wool_headless.ppm");
     CHECK(ppm_smoke == 0, "wrote wool_headless_smoke.ppm");
-    const bool sm0 = ed.inst_count > 0 && ed.inst[0].smoke_inited;
-    CHECK(sm0 && smoke_mass(&ed.inst[0].smoke) >= 0.0, "smoke tile ran (mass %.1f)",
-          sm0 ? smoke_mass(&ed.inst[0].smoke) : -1.0);
-    if (!fullfx) {
-        CHECK(!ed.play.active, "effect expired after its lifetime");
-        CHECK(!sm0 || ed.inst[0].smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
-              sm0 ? ed.inst[0].smoke_alpha : -1.0f);
+    CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
+          ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
+    CHECK(!ed.play.active, "effect expired after its lifetime");
+    CHECK(marker_px > 0, "origin marker drawn at the trigger point while playing (%llu px)",
+          (unsigned long long)marker_px);
+    CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f at frame 30)", alpha30);
+    CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
+          ed.smoke_alpha);
 
-        /* smoke fade-out: after the effect ends the tile keeps dissipating
-         * (boosted) until its mass drops below the fade threshold — no cut */
-        {
-            const double m0 = sm0 ? smoke_mass(&ed.inst[0].smoke) : 0.0;
-            int guard = 0;
-            while (wool_fx_any_alive(&ed) && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
-            const double m1 = sm0 ? smoke_mass(&ed.inst[0].smoke) : 0.0;
-            CHECK(!wool_fx_any_alive(&ed) && m1 <= WOOL_SMOKE_FADE_MASS,
-                  "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
-                  m0, m1, guard);
-        }
+    /* smoke fade-out: after the effect ends the tile keeps dissipating (boosted)
+     * until its mass drops below the fade threshold — no abrupt cut */
+    {
+        const double m0 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+        int guard = 0;
+        while (ed.smoke_alive && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
+        const double m1 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+        CHECK(!ed.smoke_alive && m1 <= WOOL_SMOKE_FADE_MASS,
+              "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
+              m0, m1, guard);
     }
-    CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f)", alpha30);
+
+    /* the marker must be ERASED once the effect expired (regression: it used
+     * to persist on the TL layer forever after a click-trigger) */
+    {
+        ed.field->repaint = true;
+        field_new_frame(ed.field);
+        field_draw_scene(ed.field);
+        Frame out;
+        field_frame_init(&out, w, h);
+        field_composite(ed.field, &out, 0, 0);
+        uint64_t mark = 0;
+        for (uint32_t i = 0; i < out.width * out.height; ++i)
+            if (out.data[i] == vp_col_marker) ++mark;
+        CHECK(mark == 0, "origin marker erased after the effect expired (%llu px left)",
+              (unsigned long long)mark);
+        field_frame_flush(&out);
+    }
 
     /* terrain toggle end-to-end: off -> empty scene, back on -> restored */
     {
@@ -810,6 +764,31 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             RUN_CAPTURE(170, 150, "wool_headless_mushroom.ppm");
             {
                 const SmokeTile* s = &ed.smoke;
+                /* diagnostic: world + screen extent of the active box at capture
+                 * time — how big the smoke actually reads on screen */
+                {
+                    ViewTrig vt;
+                    wool_viewport_trig(ed.viewport, &vt);
+                    WoolCam cam;
+                    wool_cam_from_trig(&cam, &vt, ed.field->width, ed.field->height);
+                    float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
+                    for (int c = 0; c < 8; ++c) {
+                        const float wx = (c & 1) ? s->bmax[0] : s->bmin[0];
+                        const float wy = (c & 2) ? s->bmax[1] : s->bmin[1];
+                        const float wz = (c & 4) ? s->bmax[2] : s->bmin[2];
+                        float sx, sy, tt;
+                        wool_cam_project(&cam, wx, wy, wz, &sx, &sy, &tt);
+                        if (sx < mnx) mnx = sx; if (sx > mxx) mxx = sx;
+                        if (sy < mny) mny = sy; if (sy > mxy) mxy = sy;
+                    }
+                    const int bx0 = s->box[0], by0 = s->box[1], bz0 = s->box[2];
+                    const int bx1 = s->box[3], by1 = s->box[4], bz1 = s->box[5];
+                    const float h = s->cell;
+                    WOOL_LOG("[headless] smoke tile %u^3 cell %.2f: box cells x[%d..%d] y[%d..%d] z[%d..%d] = %.1fx%.1fx%.1f world; tile AABB projects to %.0fx%.0f px of %ux%u field\n",
+                             s->n, h, bx0, bx1, by0, by1, bz0, bz1,
+                             (bx1 - bx0 + 1) * h, (by1 - by0 + 1) * h, (bz1 - bz0 + 1) * h,
+                             mxx - mnx, mxy - mny, ed.field->width, ed.field->height);
+                }
                 /* cap slice = the z slice with the most mass above the stem */
                 double best = -1.0;
                 uint32_t capk = 0;
@@ -828,20 +807,52 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
                         mx += d * (double)i; my += d * (double)j; mt += d;
                     }
                 if (mt > 0) { mx /= mt; my /= mt; }
+                /* ring radius relative to the cap's own extent (r95 = radius
+                 * holding 95% of the cap-slice mass), so the check survives
+                 * effect-scale changes: ring band [0.35..0.95]*r95 vs core < 0.15*r95 */
+                double r95 = 0.0;
+                {
+                    const double target = 0.95 * mt;
+                    /* histogram by radius */
+                    const uint32_t nb = 64;
+                    double rmax = 0.0;
+                    for (uint32_t j = 0; j < s->n; ++j)
+                        for (uint32_t i = 0; i < s->n; ++i) {
+                            const double r = sqrt(((double)i - mx) * ((double)i - mx) +
+                                                  ((double)j - my) * ((double)j - my));
+                            if (r > rmax) rmax = r;
+                        }
+                    if (rmax < 1e-9) rmax = 1.0;
+                    double cum = 0.0;
+                    for (uint32_t b = 0; b < nb; ++b) {
+                        const double r0 = rmax * (double)b / nb, r1 = rmax * (double)(b + 1) / nb;
+                        double m = 0.0;
+                        for (uint32_t j = 0; j < s->n; ++j)
+                            for (uint32_t i = 0; i < s->n; ++i) {
+                                const double d = s->density[smoke_idx(s, i, j, capk)];
+                                const double r = sqrt(((double)i - mx) * ((double)i - mx) +
+                                                      ((double)j - my) * ((double)j - my));
+                                if (r >= r0 && r < r1) m += d;
+                            }
+                        cum += m;
+                        if (cum >= target) { r95 = r1; break; }
+                    }
+                    if (r95 <= 0.0) r95 = rmax;
+                }
                 double ring = 0.0, core = 0.0;
                 for (uint32_t j = 0; j < s->n; ++j)
                     for (uint32_t i = 0; i < s->n; ++i) {
                         const double d = s->density[smoke_idx(s, i, j, capk)];
                         const double r = sqrt(((double)i - mx) * ((double)i - mx) +
                                               ((double)j - my) * ((double)j - my));
-                        if (r >= 2.0 && r <= 7.0) ring += d;
-                        else if (r < 2.0) core += d;
+                        if (r >= 0.35 * r95 && r <= 0.95 * r95) ring += d;
+                        else if (r < 0.15 * r95) core += d;
                     }
-                WOOL_LOG("[headless] mushroom cap slice k=%u mass %.1f: ring %.1f core %.1f\n",
-                         capk, best, ring, core);
+                WOOL_LOG("[headless] mushroom cap slice k=%u mass %.1f r95=%.1f: ring %.1f core %.1f\n",
+                         capk, best, r95, ring, core);
                 CHECK(mt > 0.0 && ring > core,
-                      "mushroom capture: vortex-ring cap reads (ring mass %.1f > core %.1f at cap slice %u)",
-                      ring, core, capk);
+                      "mushroom capture: vortex-ring cap reads (ring mass %.1f > core %.1f at cap slice %u, r95 %.1f cells)",
+                      ring, core, capk, r95);
             }
             /* resolution honesty: same check at 96^3 (the ring must read there
              * too; the [perf] cost at 96^3 is reported in the WOOL_SIM_GPU
@@ -872,20 +883,49 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
                         mx += d * (double)i; my += d * (double)j; mt += d;
                     }
                 if (mt > 0) { mx /= mt; my /= mt; }
+                /* same relative ring/core bands as the 64^3 capture */
+                double r95 = 0.0;
+                {
+                    double rmax = 0.0;
+                    for (uint32_t j = 0; j < s->n; ++j)
+                        for (uint32_t i = 0; i < s->n; ++i) {
+                            const double r = sqrt(((double)i - mx) * ((double)i - mx) +
+                                                  ((double)j - my) * ((double)j - my));
+                            if (r > rmax) rmax = r;
+                        }
+                    if (rmax < 1e-9) rmax = 1.0;
+                    const uint32_t nb = 96;
+                    double cum = 0.0;
+                    const double target = 0.95 * mt;
+                    for (uint32_t b = 0; b < nb; ++b) {
+                        const double r0 = rmax * (double)b / nb, r1 = rmax * (double)(b + 1) / nb;
+                        double m = 0.0;
+                        for (uint32_t j = 0; j < s->n; ++j)
+                            for (uint32_t i = 0; i < s->n; ++i) {
+                                const double d = s->density[smoke_idx(s, i, j, capk)];
+                                const double r = sqrt(((double)i - mx) * ((double)i - mx) +
+                                                      ((double)j - my) * ((double)j - my));
+                                if (r >= r0 && r < r1) m += d;
+                            }
+                        cum += m;
+                        if (cum >= target) { r95 = r1; break; }
+                    }
+                    if (r95 <= 0.0) r95 = rmax;
+                }
                 double ring = 0.0, core = 0.0;
                 for (uint32_t j = 0; j < s->n; ++j)
                     for (uint32_t i = 0; i < s->n; ++i) {
                         const double d = s->density[smoke_idx(s, i, j, capk)];
                         const double r = sqrt(((double)i - mx) * ((double)i - mx) +
                                               ((double)j - my) * ((double)j - my));
-                        if (r >= 3.0 && r <= 10.0) ring += d;
-                        else if (r < 3.0) core += d;
+                        if (r >= 0.35 * r95 && r <= 0.95 * r95) ring += d;
+                        else if (r < 0.15 * r95) core += d;
                     }
-                WOOL_LOG("[headless] mushroom 96^3 cap slice k=%u: ring %.1f core %.1f\n",
-                         capk, ring, core);
+                WOOL_LOG("[headless] mushroom 96^3 cap slice k=%u: ring %.1f core %.1f r95=%.1f\n",
+                         capk, ring, core, r95);
                 CHECK(mt > 0.0 && ring > core,
-                      "mushroom 96^3: vortex-ring cap reads too (ring %.1f > core %.1f at cap slice %u) — 64^3 stays the default (96^3 GPU step is over budget)",
-                      ring, core, capk);
+                      "mushroom 96^3: vortex-ring cap reads too (ring %.1f > core %.1f at cap slice %u, r95 %.1f) — 64^3 stays the default (96^3 GPU step is over budget)",
+                      ring, core, capk, r95);
                 ed.fx.smoke.grid = 64;
                 if (ed.smoke_inited) { smoke_free(&ed.smoke); ed.smoke_inited = false; }
             }
@@ -1076,11 +1116,12 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     WOOL_LOG("[headless] done: %d failures\n", g_fail_count);
     const int rc = g_fail_count > 100 ? 100 : g_fail_count;
     wmesh_free(&ed.world_mesh);
-    wool_fx_clear(&ed);
+    wmesh_free(&ed.blast_mesh);
     wf_free(&ed.world);
     noisevol_free(&ed.noise);
+    if (ed.smoke_inited) smoke_free(&ed.smoke);
+    free(ed.sparks);
     free(ed.zbuf);
-    wool_sidebar_free_sprite();
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     return rc;

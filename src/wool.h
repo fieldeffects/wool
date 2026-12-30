@@ -611,7 +611,9 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
     if (n) effect_sparks_spawn(&ed->fx, &ed->play, ed->sparks);
     /* (re)init the smoke tile if the grid resolution changed or it never ran */
     const uint32_t gn = ed->fx.smoke.grid < 32 ? 32 : (ed->fx.smoke.grid > 96 ? 96 : ed->fx.smoke.grid);
-    const float half = 8.0f + ed->fx.smoke.expansion * ed->fx.smoke.lifetime + 4.0f;
+    /* tile half-extent: base 16 (was 8 — the effect read as a tiny dot on the
+     * 96-wide stage) + expansion*lifetime so a bigger/longer smoke still fits */
+    const float half = 16.0f + ed->fx.smoke.expansion * ed->fx.smoke.lifetime + 4.0f;
     const float bmin[3] = { x - half, y - half, z - half * 0.6f };
     const float bmax[3] = { x + half, y + half, z + half * 1.6f };
     if (!ed->smoke_inited || ed->smoke.n != gn) {
@@ -709,8 +711,10 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
         const float phase = ed->fx.smoke.lifetime > 1e-6f
                             ? ed->play.t / ed->fx.smoke.lifetime : 1.0f;
         ns_make_params(&p, &ed->smoke, &ed->fx.smoke, org, rate, dt, phase);
-        p.emit_radius = 1.0f + br * 0.5f;
-        p.emit_speed = 6.0f;
+        /* emission coupled to the blast radius so the smoke ball is a visible
+         * fraction of the stage (was 1 + br/2, emit_speed 6) */
+        p.emit_radius = 3.0f + br;
+        p.emit_speed = 8.0f;
         p.dissipation = diss;
 #if defined(WOOL_RENDERER_VULKAN)
         if (ed->use_gpu && preview_gpu_sim_step(&ed->gpu, &ed->renderer, &ed->smoke, &p, &ed->noise)) {
@@ -874,6 +878,27 @@ static inline bool wool_pick_at(Wool* restrict ed, int sx, int sy, WoolHit* rest
 }
 
 /* --- save / load ------------------------------------------------------------------- */
+
+static inline bool wool_file_exists(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (f) { fclose(f); return true; }
+    return false;
+}
+
+static inline bool wool_copy_file(const char* src, const char* dst) {
+    FILE* a = fopen(src, "rb");
+    if (!a) return false;
+    FILE* b = fopen(dst, "wb");
+    if (!b) { fclose(a); return false; }
+    uint8_t buf[65536];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof buf, a)) > 0)
+        if (fwrite(buf, 1, n, b) != n) { ok = false; break; }
+    fclose(a);
+    fclose(b);
+    return ok;
+}
 
 static inline void wool_fx_save(Wool* restrict ed) {
     wf_mkdir(ed->effects_dir);

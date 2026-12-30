@@ -207,7 +207,7 @@ static inline void effect_defaults(Effect* e) {
     /* blast */
     e->blast.enabled = true;
     e->blast.lifetime = 0.8f;
-    { const float tv[] = { 0.0f, 0.5f, 0.12f, 7.0f, 0.5f, 2.0f, 1.0f, 0.0f };
+    { const float tv[] = { 0.0f, 0.5f, 0.12f, 9.0f, 0.5f, 2.5f, 1.0f, 0.0f };
       wcurve_init(&e->blast.radius, 4, tv); }
     e->blast.noise_amp = 0.6f;
     e->blast.noise_seed = 20260101u;
@@ -228,11 +228,11 @@ static inline void effect_defaults(Effect* e) {
     e->smoke.lifetime = 3.0f;
     { const float tv[] = { 0.0f, 1.0f, 0.3f, 0.6f, 1.0f, 0.0f };
       wcurve_init(&e->smoke.emission, 3, tv); }
-    e->smoke.buoyancy = 2.2f;
-    e->smoke.dissipation = 0.35f;
-    e->smoke.expansion = 0.5f;
+    e->smoke.buoyancy = 2.8f;      /* stronger plume: reads bigger on the 96-wide stage */
+    e->smoke.dissipation = 0.25f;  /* lower: smoke persists long enough to be seen */
+    e->smoke.expansion = 0.8f;
     e->smoke.grid = 64;
-    e->smoke.steps = 32;
+    e->smoke.steps = 40;
     e->smoke.seed = 4242u;
     e->smoke.r = 0.25f; e->smoke.g = 0.24f; e->smoke.b = 0.26f;
     /* v2 solver defaults (solver-default fallbacks for old effect files) */

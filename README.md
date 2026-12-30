@@ -88,7 +88,13 @@ the documented default; GPU↔CPU parity pinned in `wool --headless`).
 
 ## Export format — the loom connection
 
-Each authored effect saves as **one s7 file** (`<exe>/effects/<name>.scm`):
+Each authored effect saves as **one s7 file** (`<exe>/effects/<name>.scm`).
+The **default effect is the bundled v2 preset `mushroom_ns`**
+(`assets/effects/mushroom_ns.scm`, copied next to the binary at build time and
+seeded into `<exe>/effects/` on first run; loaded at startup unless
+`WOOL_LOAD=<path>` / `WOOL_EFFECT=<name>` override). It showcases the v2
+solver keys: `(solver ns) (mode mushroom) (hot …) (obstacles 1) (iterations 60)
+(vorticity …) (temperature …) (perturb …) (perturb-seed …)`.
 
 ```scheme
 ((version 1)
