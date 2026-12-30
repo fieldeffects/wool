@@ -21,7 +21,7 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4 camW;        /* wx wy wz zr  (depth row + half-range) */
     vec4 boxMin;      /* xyz: smoke AABB min, w: sigma (extinction) */
     vec4 boxMax;      /* xyz: smoke AABB max, w: steps (bounded) */
-    vec4 tint;        /* rgb: smoke tint */
+    vec4 tint;        /* rgb: smoke tint, w: envelope alpha in [0,1] (fades to 0) */
     vec4 params;      /* x: ambient, y: sun intensity, z: width, w: height */
     vec4 sun;         /* xyz: dir toward the sun, w: intensity */
     vec4 points[4];    /* point lights: xyz pos, w intensity */
@@ -113,7 +113,10 @@ void main() {
             float diff = scene_t - tt;   /* >0: smoke in front of the surface */
             fade = clamp(diff / 2.0, 0.0, 1.0);
         }
-        float seg = sigma * dens * ds * fade;
+        /* envelope-driven opacity: alpha scales extinction AND in-scatter,
+         * so alpha==0 renders nothing (fade to alpha 0, controlled by the
+         * emission envelope in the SMOKE panel) */
+        float seg = sigma * dens * ds * fade * ubo.tint.w;
         acc += T * seg * li * ubo.tint.rgb;
         T *= exp(-seg);
     }

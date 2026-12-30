@@ -4,7 +4,7 @@
  *
  * One window: a fixed orthographic isometric viewport (identical projection
  * math to loom) showing a small generated test scene (loom-style fractal
- * value noise terrain + one .manifold prop), plus the effect rack
+ * value noise terrain, switchable), plus the effect rack
  * (s7-declared panels) on the left. TRIGGER (or a click in the viewport)
  * plays the authored effect at the picked surface point.
  *
@@ -138,7 +138,7 @@ typedef struct {
     Entity* fps_box;
     Entity* stats_box;
     Entity* sb[6];                 /* sidebar toggles: scene, light, blast, sparks, smoke, stats */
-    Entity* sc_seed, *sc_regen, *sc_trig, *sc_save, *sc_load, *sc_name;
+    Entity* sc_seed, *sc_regen, *sc_trig, *sc_save, *sc_load, *sc_terrain, *sc_name;
     Entity* lt_en, *lt_r, *lt_g, *lt_b, *lt_int_curve, *lt_radius, *lt_ox, *lt_oy, *lt_oz, *lt_life;
     Entity* bl_en, *bl_rad_curve, *bl_noise, *bl_seed, *bl_stretch, *bl_r, *bl_g, *bl_b;
     Entity* sp_en, *sp_count, *sp_life, *sp_spd_curve, *sp_grav, *sp_size, *sp_seed, *sp_r, *sp_g, *sp_b;
@@ -153,8 +153,7 @@ typedef struct {
     WMesh  world_mesh;
     WoolAabb world_aabb;
     WFTerrainParams tg;
-    char   prop_path[512];
-    bool   prop_on;
+    bool   terrain_on;          /* TERRAIN toggle (scene panel); default OFF */
     NoiseVol noise;
     char   noise_path[512];
     uint32_t noise_seed, noise_res;
@@ -169,6 +168,11 @@ typedef struct {
     EffectPlay play;
     SmokeTile smoke;
     bool smoke_inited;
+    bool smoke_alive;           /* density > fade threshold: render + keep stepping
+                                 * (the fade-out after the emission lifetime) */
+    float smoke_alpha;          /* envelope-driven opacity in [0,1]; the smoke pass
+                                 * scales extinction/emission by it, so the envelope
+                                 * end point (default 0) fades the smoke to alpha==0 */
     WSpark* sparks;
     uint32_t spark_cap;
     WMesh blast_mesh;
@@ -288,8 +292,7 @@ static inline void wool_read_tuning(Wool* restrict ed) {
     ed->tg.seed = (uint32_t)wool_s7_int(s7, "wool-scene-seed", 20260101);
     ed->tg.rocks = (uint32_t)wool_s7_int(s7, "wool-scene-rocks", 8);
     ed->tg.material = 1;
-    snprintf(ed->prop_path, sizeof ed->prop_path, "%s", wool_s7_str(s7, "wool-prop-path", "assets/prop/crystal.manifold"));
-    ed->prop_on = wool_s7_float(s7, "wool-prop-on", 1) != 0.0f;
+    ed->terrain_on = wool_s7_float(s7, "wool-terrain-on", 0) != 0.0f;
     ed->noise_seed = (uint32_t)wool_s7_int(s7, "wool-noise-seed", 4242);
     ed->noise_res = (uint32_t)wool_s7_float(s7, "wool-noise-res", 64u);
     snprintf(ed->noise_path, sizeof ed->noise_path, "%s", wool_s7_str(s7, "wool-noise-path", "assets/noise3d"));
@@ -434,6 +437,7 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sc_trig, "wool-sc-trig-uid");
     WOOL_ENT(ed->sc_save, "wool-sc-save-uid");
     WOOL_ENT(ed->sc_load, "wool-sc-load-uid");
+    WOOL_ENT(ed->sc_terrain, "wool-sc-terrain-uid");
     WOOL_ENT(ed->sc_name, "wool-sc-name-uid");
     WOOL_ENT(ed->lt_en, "wool-lt-en-uid");
     WOOL_ENT(ed->lt_r, "wool-lt-r-uid");
@@ -535,18 +539,9 @@ static inline void wool_scene_build(Wool* restrict ed) {
     if (f->sdf) wf_free(f);
     wf_init(f, -hx, -hy, 0, ed->tg.size_x, ed->tg.size_y, (uint32_t)sz);
     ed->tg.seed = (uint32_t)(ed->sc_seed ? (uint32_t)(ed->sc_seed->value[CP_COARSE] + ed->sc_seed->value[CP_FINE]) : ed->tg.seed);
-    wfield_scene_terrain(f, ed->tg);
-    /* the authored .manifold prop, unioned near the centre */
-    if (ed->prop_on) {
-        char exedir[1024];
-        wool_exe_dir(exedir, sizeof exedir);
-        char path[1200];
-        snprintf(path, sizeof path, "%s%s", exedir, ed->prop_path);
-        if (!wfield_prop_load(f, path, -6, -6, 4, 3))
-            WOOL_ERR("[wool] prop load failed: %s (scene continues without it)\n", path);
-        else
-            WOOL_LOG("[wool] prop loaded: %s\n", path);
-    }
+    if (ed->terrain_on)
+        wfield_scene_terrain(f, ed->tg);
+    /* no prop: the preview scene is the (optional) terrain block only */
     wfield_compute_sdf(f);
     wmesh_free(&ed->world_mesh);
     wfield_extract_sn(f, &ed->world_mesh);
@@ -557,8 +552,9 @@ static inline void wool_scene_build(Wool* restrict ed) {
         vext->bx1 = f->x0 + (int32_t)f->sx; vext->by1 = f->y0 + (int32_t)f->sy;
         vext->bz1 = f->z0 + (int32_t)f->sz;
         const float z = wool_viewport_fit_grid(ed->viewport);
-        WOOL_LOG("[wool] scene built: %ux%ux%u cells, %u tris, fit zoom %.3f (seed %u)\n",
-                 f->sx, f->sy, f->sz, ed->world_mesh.tri_count, z, ed->tg.seed);
+        WOOL_LOG("[wool] scene built: %ux%ux%u cells, %u tris, fit zoom %.3f (seed %u, terrain %s)\n",
+                 f->sx, f->sy, f->sz, ed->world_mesh.tri_count, z, ed->tg.seed,
+                 ed->terrain_on ? "on" : "off");
     }
     ++ed->scene_rev;
     ++wool_viewport_scene_rev;
@@ -621,11 +617,31 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
     WOOL_LOG("[wool] TRIGGER at (%.2f %.2f %.2f)\n", x, y, z);
 }
 
+/** @brief Dissipation multiplier applied once emission has ended — the smoke
+ *         FADES OUT over ~1-2 s instead of being cut at the lifetime edge. */
+constexpr float WOOL_SMOKE_FADE_BOOST = 4.0f;
+/** @brief Density-mass below which the smoke tile is considered gone. */
+constexpr double WOOL_SMOKE_FADE_MASS = 1.0;
+
 /** @brief Advance the effect by dt and refresh the derived per-frame state
- *         (point light slot 1, blast mesh, smoke tile). */
+ *         (point light slot 1, blast mesh, smoke tile).
+ *  @details Smoke outlives the trigger: after the emission lifetime the tile
+ *           keeps advecting with WOOL_SMOKE_FADE_BOOST dissipation until its
+ *           mass drops below WOOL_SMOKE_FADE_MASS, and smoke_alive keeps the
+ *           render mask on during that fade (wool_app/wool_sw_overlay). */
 static inline void wool_effect_step(Wool* restrict ed, float dt) {
     const bool was_active = ed->play.active;
+    ed->smoke_alive = false;
+    ed->smoke_alpha = (ed->smoke_inited && ed->fx.smoke.enabled)
+                      ? effect_smoke_alpha_at(&ed->fx, &ed->play) : 0.0f;
     if (!ed->play.active) {
+        /* fade-out only: the effect is over, the smoke still dissipates */
+        if (ed->smoke_inited && ed->fx.smoke.enabled && smoke_mass(&ed->smoke) > WOOL_SMOKE_FADE_MASS) {
+            FxSmoke fxs = ed->fx.smoke;
+            fxs.dissipation *= WOOL_SMOKE_FADE_BOOST;
+            smoke_step(&ed->smoke, &fxs, dt, &ed->noise);
+            ed->smoke_alive = smoke_mass(&ed->smoke) > WOOL_SMOKE_FADE_MASS;
+        }
         ed->point_count = 1;   /* scene light only */
         return;
     }
@@ -647,15 +663,24 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
                     ed->fx.blast.noise_seed, &ed->noise);
         WOOL_ZONE_END();
     }
-    if (ed->smoke_inited && ed->fx.smoke.enabled && ed->play.t <= ed->fx.smoke.lifetime) {
-        WOOL_ZONE("smoke_step");
-        const float rate = effect_smoke_emission_at(&ed->fx, &ed->play);
-        const float org[3] = { ed->play.ox, ed->play.oy, ed->play.oz + 0.5f };
-        const float er = 1.0f + br * 0.5f;
-        if (rate > 0.0f)
-            smoke_inject(&ed->smoke, org, er, rate, dt, 6.0f);
-        smoke_step(&ed->smoke, &ed->fx.smoke, dt, &ed->noise);
-        WOOL_ZONE_END();
+    if (ed->smoke_inited && ed->fx.smoke.enabled) {
+        if (ed->play.t <= ed->fx.smoke.lifetime) {
+            WOOL_ZONE("smoke_step");
+            const float rate = effect_smoke_emission_at(&ed->fx, &ed->play);
+            const float org[3] = { ed->play.ox, ed->play.oy, ed->play.oz + 0.5f };
+            const float er = 1.0f + br * 0.5f;
+            if (rate > 0.0f)
+                smoke_inject(&ed->smoke, org, er, rate, dt, 6.0f);
+            smoke_step(&ed->smoke, &ed->fx.smoke, dt, &ed->noise);
+            ed->smoke_alive = true;
+            WOOL_ZONE_END();
+        } else if (smoke_mass(&ed->smoke) > WOOL_SMOKE_FADE_MASS) {
+            /* emission over (but other layers may still play): fade the smoke */
+            FxSmoke fxs = ed->fx.smoke;
+            fxs.dissipation *= WOOL_SMOKE_FADE_BOOST;
+            smoke_step(&ed->smoke, &fxs, dt, &ed->noise);
+            ed->smoke_alive = smoke_mass(&ed->smoke) > WOOL_SMOKE_FADE_MASS;
+        }
     }
     float maxlife = 0.0f;
     if (ed->fx.light.enabled)  maxlife = fmaxf(maxlife, ed->fx.light.lifetime);
@@ -665,12 +690,14 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
     if (ed->play.t > maxlife + 0.05f) {
         ed->play.active = false;
         ed->point_count = 1;
+        /* the origin marker lives only while the effect plays */
+        if (ed->viewport) wool_viewport_set_origin(ed->viewport, false, 0.0f, 0.0f, 0.0f);
     }
     ++wool_viewport_fx_gen;
     /* the viewport redraws on fx_gen change, but field_draw_scene only visits
      * entities with repaint set — mark the viewport every active frame (and
      * once more when the effect expires, to restore the clean scene) */
-    if (ed->play.active || was_active) {
+    if (ed->play.active || was_active || ed->smoke_alive) {
         if (ed->viewport) ed->viewport->repaint = true;
         if (ed->field) ed->field->repaint = true;
     }
@@ -698,11 +725,12 @@ static inline void wool_sw_overlay(Frame* restrict layer, const ltrb32u* restric
     { WOOL_ZONE("sw_sparks");
     wool_sw_sparks(&cam, &ed->fx, &ed->play, ed->sparks, layer, bounds, ed->zbuf);
     WOOL_ZONE_END(); }
-    if (ed->smoke_inited && ed->fx.smoke.enabled && ed->play.active) {
+    if (ed->smoke_inited && ed->fx.smoke.enabled && ed->smoke_alive && ed->smoke_alpha > 0.0f) {
         { WOOL_ZONE("sw_smoke_raymarch");
         const float tint[3] = { ed->fx.smoke.r, ed->fx.smoke.g, ed->fx.smoke.b };
         smoke_raymarch_sw(&ed->smoke, &cam, tint, ed->fx.smoke.steps,
                          &ed->light, ed->points, ed->point_count, ed->light.ambient,
+                         ed->smoke_alpha,
                          layer, bounds, ed->zbuf);
         WOOL_ZONE_END(); }
     }
@@ -812,6 +840,14 @@ static inline void wool_poll_rack(Wool* restrict ed) {
         const bool down = ed->sc_regen->value[CP_COARSE] > 0.5f;
         if (down && !ed->regen_was) wool_scene_build(ed);
         ed->regen_was = down;
+    }
+    if (ed->sc_terrain) {
+        const bool on = ed->sc_terrain->value[CP_COARSE] > 0.5f;
+        if (on != ed->terrain_on) {   /* TERRAIN toggled: rebuild the scene */
+            ed->terrain_on = on;
+            WOOL_LOG("[wool] terrain %s -> rebuilding scene\n", on ? "ON" : "OFF");
+            wool_scene_build(ed);
+        }
     }
     if (ed->sc_trig) {
         const bool down = ed->sc_trig->value[CP_COARSE] > 0.5f;

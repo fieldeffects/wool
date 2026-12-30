@@ -29,7 +29,7 @@ target_include_directories(field SYSTEM INTERFACE ${CMAKE_SOURCE_DIR})
 
 # manifold — the voxel asset exchange format (submodule, consumed read-only):
 # manifoldscm manifest parser, packed .manifold container reader, validator,
-# PLANE layer decoder. Wool's preview scene loads its authored voxel prop
+# PLANE layer decoder. Wool carries .manifold voxel prop read/write tooling
 # through this format.
 if(NOT EXISTS "${CMAKE_SOURCE_DIR}/manifold/include/manifold.h")
     message(FATAL_ERROR
@@ -248,10 +248,10 @@ if(WOOL_RENDERER STREQUAL "vulkan" AND WIN32)
         COMMENT "Copying vulkan-1.dll next to wool.exe")
 endif()
 
-# Runtime assets (the authored .manifold prop) live in the repo's assets/ and
-# are loaded from <exe-dir>/assets/... — copy them next to the binary so a
-# fresh build runs without manual steps. The 3D noise volume is NOT here: it is
-# generated on first run into <exe-dir>/assets/noise3d when missing.
+# Runtime assets live in the repo's assets/ and are loaded from
+# <exe-dir>/assets/... — copy them next to the binary so a fresh build runs
+# without manual steps. The 3D noise volume is NOT here: it is generated on
+# first run into <exe-dir>/assets/noise3d when missing.
 if(EXISTS "${CMAKE_SOURCE_DIR}/assets")
     add_custom_command(TARGET wool POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -311,34 +311,6 @@ elseif(MSVC)
         $<$<CONFIG:Debug>:/Od /Zi>
         $<$<CONFIG:Release>:/O2>
     )
-endif()
-
-# --- Utilities ----------------------------------------------------------------
-# make_prop — standalone authoring tool: generate wool's demo voxel prop
-# (assets/prop/crystal.manifold) deterministically from a fixed seed and
-# self-validate the written asset with the manifold library before exit 0.
-# The utility/ directory is optional (local tooling) — only add the target
-# when the source is there, so the build works without it.
-if(EXISTS "${CMAKE_SOURCE_DIR}/utility/make_prop.c")
-add_executable(make_prop utility/make_prop.c)
-set_target_properties(make_prop PROPERTIES
-    C_STANDARD 23
-    C_STANDARD_REQUIRED ON
-    C_EXTENSIONS ON
-)
-if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(make_prop PRIVATE -Wall -Wextra -Wpedantic -Werror)
-elseif(MSVC)
-    target_compile_options(make_prop PRIVATE /W4 /WX)
-endif()
-# make_prop also links the (header-only) field target purely for its SYSTEM
-# repo-root include path: src/wfield.h includes "plane/plane.h".
-if(WIN32)
-    target_compile_definitions(make_prop PRIVATE _CRT_SECURE_NO_WARNINGS)
-    target_link_libraries(make_prop field manifold)
-else()
-    target_link_libraries(make_prop field manifold m)
-endif()
 endif()
 
 # WOOL_PERF=ON — verbose [perf] logging into wool-debug.log: per-frame phase

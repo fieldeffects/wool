@@ -57,13 +57,13 @@
         (sector ID: sb-sparks-uid NodeID: sidebar-id
                 Left: sb-check-x Top: (sb-row 3)
                 Width: sb-check-side Height: sb-check-side
-                Type: ST_CHECKBOX DefaultValue: 0
+                Type: ST_CHECKBOX DefaultValue: 1
                 CoreType: F_CT_CONTROL Flags: 0))
       (list
         (sector ID: sb-smoke-uid NodeID: sidebar-id
                 Left: sb-check-x Top: (sb-row 4)
                 Width: sb-check-side Height: sb-check-side
-                Type: ST_CHECKBOX DefaultValue: 0
+                Type: ST_CHECKBOX DefaultValue: 1
                 CoreType: F_CT_CONTROL Flags: 0))
       (list
         (sector ID: sb-stats-uid NodeID: sidebar-id

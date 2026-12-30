@@ -132,7 +132,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         double pf_pump = 0, pf_mid = 0, pf_draw = 0, pf_fx = 0, pf_begin = 0, pf_upload = 0, pf_mesh = 0, pf_pass = 0, pf_present = 0;
         const double pump_t0 = wool_now();
 #endif
-        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active;
+        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active || ed.smoke_alive;
         if (had_work) {
             const double wait = next_frame - wool_now();
             wool_pump_events(&ed, wait > 0.0 ? (int)(wait * 1000.0) + 1 : 0);
@@ -174,7 +174,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 }
             }
         }
-        const bool active = ed.input_dirty || ed.field->repaint || ed.play.active;
+        const bool active = ed.input_dirty || ed.field->repaint || ed.play.active || ed.smoke_alive;
         ed.input_dirty = false;
         if (!active) {
             fps_frames = 0;
@@ -238,7 +238,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                               ed.mats, &ed.world_mesh, &ed.blast_mesh,
                               effect_blast_radius_at(&ed.fx, &ed.play) > 0.0f,
                               &ed.fx, &ed.play, ed.sparks,
-                              ed.smoke_inited && ed.fx.smoke.enabled && ed.play.active ? &ed.smoke : nullptr,
+                              ed.smoke_inited && ed.fx.smoke.enabled && ed.smoke_alive && ed.smoke_alpha > 0.0f ? &ed.smoke : nullptr,
                               (uint32_t)(ed.viewport_node - ed.field->node));
             WOOL_ZONE_END();
 #if defined(WOOL_PERF)
@@ -436,6 +436,20 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     wool_materials_default(ed.mats);
     WOOL_ERR("[headless] build UI (%ux%u)\n", w, h);
     wool_build_ui(&ed, w, h);
+    CHECK(!ed.terrain_on && ed.sc_terrain && ed.sc_terrain->value[CP_COARSE] < 0.5f,
+          "terrain disabled by default (flag off, TERRAIN checkbox off)");
+    {
+        bool all_on = true;
+        for (int i = 0; i < 6; ++i)
+            if (!ed.sb[i] || ed.sb[i]->value[CP_COARSE] < 0.5f) all_on = false;
+        CHECK(all_on, "all sidebar panel toggles default ON (scene/light/blast/sparks/smoke/stats)");
+    }
+    ed.terrain_on = true;   /* headless renders the full terrain scene */
+    if (ed.sc_terrain) {
+        ed.sc_terrain->value[CP_COARSE] = 1.0f;
+        ed.sc_terrain->value[CP_FINE] = 0.0f;
+        ed.sc_terrain->repaint = true;
+    }
     effect_defaults(&ed.fx);
     wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
@@ -486,13 +500,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         const int32_t hx = (int32_t)ed.tg.size_x / 2, hy = (int32_t)ed.tg.size_y / 2;
         wf_init(&f2, -hx, -hy, 0, ed.tg.size_x, ed.tg.size_y, 32);
         wfield_scene_terrain(&f2, ed.tg);
-        if (ed.prop_on) {
-            char exedir[1024];
-            wool_exe_dir(exedir, sizeof exedir);
-            char path[1200];
-            snprintf(path, sizeof path, "%s%s", exedir, ed.prop_path);
-            (void)wfield_prop_load(&f2, path, -6, -6, 4, 3);
-        }
         wfield_compute_sdf(&f2);
         wfield_extract_sn(&f2, &m2);
         const bool same = m2.vert_count == ed.world_mesh.vert_count &&
@@ -506,7 +513,8 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     /* drive frames imperatively: trigger at frame 10 at the viewport centre */
     const int cx = (int)(ed.viewport->bounds.l + ed.viewport->bounds.r) / 2;
     const int cy = (int)(ed.viewport->bounds.t + ed.viewport->bounds.b) / 2;
-    uint64_t mesh_px = 0, fx_px = 0;
+    uint64_t mesh_px = 0, fx_px = 0, marker_px = 0;
+    float alpha30 = -1.0f;
     int ppm_peak = 0, ppm_smoke = 0;
     for (int frame = 0; frame < 200; ++frame) {   /* > smoke lifetime (3s) so the
                                                        effect must expire */
@@ -520,6 +528,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         wool_poll_rack(&ed);
         wool_sync_readouts(&ed);
         wool_effect_step(&ed, 1.0f / 60.0f);
+        if (frame == 30) alpha30 = ed.smoke_alpha;
         field_new_frame(ed.field);
         field_draw_scene(ed.field);
         if (frame == 30 || frame == 100) {
@@ -528,8 +537,10 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             field_composite(ed.field, &out, 0, 0);
             uint64_t cnt = 0;
             const uint32_t bg = vp_col_background;
-            for (uint32_t i = 0; i < out.width * out.height; ++i)
+            for (uint32_t i = 0; i < out.width * out.height; ++i) {
                 if (out.data[i] != bg && (out.data[i] & 0xFF) == 0xFF) ++cnt;
+                if (out.data[i] == vp_col_marker) ++marker_px;
+            }
             if (frame == 30) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
             else { fx_px = cnt; ppm_smoke = wool_write_ppm(&out, "wool_headless_smoke.ppm"); }
             field_frame_flush(&out);
@@ -544,6 +555,53 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
           ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
     CHECK(!ed.play.active, "effect expired after its lifetime");
+    CHECK(marker_px > 0, "origin marker drawn at the trigger point while playing (%llu px)",
+          (unsigned long long)marker_px);
+    CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f at frame 30)", alpha30);
+    CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
+          ed.smoke_alpha);
+
+    /* smoke fade-out: after the effect ends the tile keeps dissipating (boosted)
+     * until its mass drops below the fade threshold — no abrupt cut */
+    {
+        const double m0 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+        int guard = 0;
+        while (ed.smoke_alive && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
+        const double m1 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+        CHECK(!ed.smoke_alive && m1 <= WOOL_SMOKE_FADE_MASS,
+              "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
+              m0, m1, guard);
+    }
+
+    /* the marker must be ERASED once the effect expired (regression: it used
+     * to persist on the TL layer forever after a click-trigger) */
+    {
+        ed.field->repaint = true;
+        field_new_frame(ed.field);
+        field_draw_scene(ed.field);
+        Frame out;
+        field_frame_init(&out, w, h);
+        field_composite(ed.field, &out, 0, 0);
+        uint64_t mark = 0;
+        for (uint32_t i = 0; i < out.width * out.height; ++i)
+            if (out.data[i] == vp_col_marker) ++mark;
+        CHECK(mark == 0, "origin marker erased after the effect expired (%llu px left)",
+              (unsigned long long)mark);
+        field_frame_flush(&out);
+    }
+
+    /* terrain toggle end-to-end: off -> empty scene, back on -> restored */
+    {
+        const bool t0 = ed.terrain_on;
+        ed.terrain_on = false;
+        wool_scene_build(&ed);
+        CHECK(ed.world_mesh.tri_count == 0,
+              "terrain OFF -> empty scene mesh (%u tris)", ed.world_mesh.tri_count);
+        ed.terrain_on = t0;
+        wool_scene_build(&ed);
+        CHECK(ed.world_mesh.tri_count > 1000,
+              "terrain back ON -> scene restored (%u tris)", ed.world_mesh.tri_count);
+    }
 
     WOOL_LOG("[headless] done: %d failures\n", g_fail_count);
     const int rc = g_fail_count > 100 ? 100 : g_fail_count;

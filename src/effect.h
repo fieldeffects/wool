@@ -81,6 +81,18 @@ static inline float wcurve_eval(const WCurve* restrict c, float t) {
          + (-2.0f * s3 + 3.0f * s2) * v1 + (s3 - s2) * m1;
 }
 
+/** @brief Peak of the curve over [0,1] (65 samples — deterministic; the
+ *         Catmull-Rom spline can overshoot between control points, so the
+ *         peak is sampled, not taken from the points). */
+static inline float wcurve_peak(const WCurve* restrict c) {
+    float m = 0.0f;
+    for (int i = 0; i <= 64; ++i) {
+        const float v = wcurve_eval(c, (float)i / 64.0f);
+        if (v > m) m = v;
+    }
+    return m;
+}
+
 /* --- the four layers ---------------------------------------------------------- */
 
 /** @brief LIGHT — one transient point light driving the preview's point-light
@@ -417,6 +429,19 @@ static inline float effect_smoke_emission_at(const Effect* e, const EffectPlay* 
     if (!e->smoke.enabled || !p->active || p->t > e->smoke.lifetime) return 0.0f;
     const float lt = e->smoke.lifetime > 1e-6f ? p->t / e->smoke.lifetime : 1.0f;
     return wcurve_eval(&e->smoke.emission, lt);
+}
+
+/** @brief Smoke opacity alpha in [0,1] driven by the emission ENVELOPE:
+ *         s = t/lifetime clamped to [0,1], alpha = clamp01(curve(s)/peak).
+ *         The envelope's shape IS the fade — its end point (default v = 0)
+ *         drives alpha to exactly 0.0 at the end of the smoke lifetime.
+ *         (Not gated on p->active: after expiry s clamps to 1 -> curve end.) */
+static inline float effect_smoke_alpha_at(const Effect* restrict e, const EffectPlay* restrict p) {
+    const float life = e->smoke.lifetime;
+    const float s = life > 1e-6f ? fminf(fmaxf(p->t / life, 0.0f), 1.0f) : 1.0f;
+    const float v = wcurve_eval(&e->smoke.emission, s);
+    const float peak = wcurve_peak(&e->smoke.emission);
+    return peak > 1e-6f ? fminf(fmaxf(v / peak, 0.0f), 1.0f) : 0.0f;
 }
 
 /** @brief Spark spawn record (shared by the GPU vertex buffer and the CPU

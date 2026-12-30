@@ -6,7 +6,7 @@
  *
  * Pipeline (same shape as loom's, single dense grid instead of 32³ chunks):
  *
- *   occupancy + material grid  (terrain columns + .manifold prop, unioned)
+ *   occupancy + material grid  (terrain columns; props via wfield_prop_load)
  *        │  wfield_compute_sdf — exact squared EDT (Felzenszwalb 1D passes),
  *        │  signed by occupancy; the SDF is computed WHEN THE SCENE IS
  *        │  AUTHORED, never deferred (inherited loom rule §4.2)
@@ -19,8 +19,8 @@
  *   WMesh (64-byte vertices, loom's SNVertex layout) → preview renderer
  *
  * IO: .plane stacks for the field itself (sdf/mat slices, loom's convention)
- * and .manifold assets for props (manifold submodule reader; wool also carries
- * the folder-form writer used by utility/make_prop.c).
+ * and .manifold assets for voxel props (manifold submodule reader; wool also
+ * carries the folder-form writer, exercised by the tests).
  */
 #pragma once
 
@@ -292,7 +292,7 @@ static inline void wfield_compute_sdf(WField* restrict f) {
     free(empty); free(d_solid); free(d_empty);
 }
 
-/* --- scene build: terrain block + prop -------------------------------------- */
+/* --- scene build: terrain block --------------------------------------------- */
 
 typedef struct {
     uint32_t seed;
@@ -490,7 +490,7 @@ static inline bool wfield_prop_load(WField* restrict f, const char* path,
 }
 
 /** @brief Folder-form .manifold WRITER (palette encoding, axis z) — shared by
- *         utility/make_prop.c (authoring the demo prop) and the tests.
+ *         the tests (writer -> reader round-trip).
  *         mat[] is W*H*D palette indices, 0 = empty; empty slices omitted,
  *         slices cropped to their solid bbox (loom's convention). */
 static inline bool wool_manifold_write(const char* dir, const char* name,

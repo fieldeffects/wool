@@ -1306,7 +1306,10 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
     /* smoke: (re)create the density texture at the authored grid size, upload
      * when the tile revision moved, fill the smoke UBO */
     g->smoke_on = false;
-    if (smoke && fx->smoke.enabled && play->active) {
+    /* smoke renders while the caller says the tile is alive — NOT gated on
+     * play->active, so the post-lifetime fade-out still draws (the envelope
+     * alpha in tint.w fades it to 0) */
+    if (smoke && fx->smoke.enabled) {
         if ((smoke->n != g->dens_n || !g->dens_img) && !pg_create_density(g, ctx, smoke->n)) {
             /* creation failed — skip smoke this run */
         } else if (g->dens_img) {
@@ -1321,7 +1324,9 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             mu->boxMax[0] = smoke->bmax[0]; mu->boxMax[1] = smoke->bmax[1];
             mu->boxMax[2] = smoke->bmax[2]; mu->boxMax[3] = (float)fx->smoke.steps;
             mu->tint[0] = fx->smoke.r; mu->tint[1] = fx->smoke.g;
-            mu->tint[2] = fx->smoke.b; mu->tint[3] = 1.0f;
+            mu->tint[2] = fx->smoke.b;
+            mu->tint[3] = effect_smoke_alpha_at(fx, play);   /* envelope alpha */
+
             mu->params[0] = light->ambient; mu->params[1] = light->intensity;
             mu->params[2] = (float)g->w; mu->params[3] = (float)g->h;
             mu->sun[0] = light->dx; mu->sun[1] = light->dy; mu->sun[2] = light->dz;

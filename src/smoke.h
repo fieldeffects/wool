@@ -394,7 +394,7 @@ static inline void smoke_raymarch_sw(const SmokeTile* restrict s, const WoolCam*
                                const float tint[3], uint32_t steps,
                                const WoolLight* restrict sun,
                                const WoolPointLight* restrict points, uint32_t npoints,
-                               float ambient,
+                               float ambient, float alpha,
                                Frame* restrict layer, const ltrb32u* restrict vb,
                                const float* restrict zbuf) {
     const uint32_t fw = layer->width, fh = layer->height;
@@ -464,7 +464,9 @@ static inline void smoke_raymarch_sw(const SmokeTile* restrict s, const WoolCam*
                     const float diff = scene_t - st;   /* >0: smoke in front of surface */
                     f = fminf(fmaxf(diff / fade, 0.0f), 1.0f);
                 }
-                const float seg = sigma * dens * ds * f;
+                /* envelope-driven opacity: alpha scales extinction AND
+                 * in-scatter, so alpha==0 renders nothing (fade to 0) */
+                const float seg = sigma * dens * ds * f * alpha;
                 lr += T * seg * sr * tint[0];
                 lg += T * seg * sg * tint[1];
                 lb += T * seg * sb * tint[2];
