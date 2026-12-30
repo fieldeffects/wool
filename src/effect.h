@@ -102,7 +102,10 @@ static inline float wcurve_peak(const WCurve* restrict c) {
 typedef struct {
     bool   enabled;
     float  lifetime;      ///< seconds
-    float  r, g, b;       ///< colour
+    float  r, g, b;       ///< base colour
+    WCurve cr, cg, cb;     ///< colour ramp: per-channel multiplier over normalised
+                           ///< lifetime (default flat 1.0 = base colour; a flash
+                           ///< ramps white -> orange -> dark red)
     WCurve intensity;     ///< over normalised lifetime (absolute intensity)
     float  radius;        ///< attenuation radius (world units)
     float  ox, oy, oz;    ///< position offset from the hit point
@@ -114,6 +117,8 @@ typedef struct {
     bool     enabled;
     float    lifetime;
     WCurve   radius;       ///< world radius over normalised lifetime
+    WCurve   rise;         ///< world z-offset over normalised lifetime (fireball /
+                           ///< mushroom stem rises; default flat 0)
     float    noise_amp;   ///< displacement amplitude (cells)
     uint32_t noise_seed;
     float    stretch;     ///< vertical (z) stretch
@@ -158,6 +163,7 @@ typedef struct {
     float    buoyancy;    ///< upward acceleration per unit density (curl) / buoyancy gain (ns)
     float    dissipation; ///< per-second fractional mass loss
     float    expansion;   ///< grid growth factor per second
+    float    scale;       ///< whole-cloud size multiplier (tile size + injection radius)
     uint32_t grid;        ///< density grid resolution (n^3), 32..96
     uint32_t steps;       ///< raymarch step count (bounded)
     uint32_t seed;        ///< noise volume seed
@@ -185,9 +191,13 @@ typedef struct {
     FxSmoke  smoke;
 } Effect;
 
-/** @brief Live playback state (one trigger). */
+/** @brief Live playback state (one trigger). paused/loop/has_origin are
+ *         host-side preview instruments (timeline), never exported. */
 typedef struct {
     bool  active;
+    bool  paused;         ///< timeline PLAY/PAUSE
+    bool  loop;           ///< timeline LOOP: wrap t to 0 at the end
+    bool  has_origin;     ///< ox/oy/oz hold a real trigger point
     float t;              ///< seconds since trigger
     float ox, oy, oz;   ///< world origin (the picked surface point)
 } EffectPlay;
@@ -200,6 +210,9 @@ static inline void effect_defaults(Effect* e) {
     e->light.enabled = true;
     e->light.lifetime = 1.2f;
     e->light.r = 1.0f; e->light.g = 0.55f; e->light.b = 0.2f;
+    { const float tv[] = { 0.0f, 1.0f, 1.0f, 1.0f };   /* flat ramp = base colour */
+      wcurve_init(&e->light.cr, 2, tv); wcurve_init(&e->light.cg, 2, tv);
+      wcurve_init(&e->light.cb, 2, tv); }
     { const float tv[] = { 0.0f, 9.0f, 0.15f, 4.0f, 1.0f, 0.0f };
       wcurve_init(&e->light.intensity, 3, tv); }
     e->light.radius = 10.0f;
@@ -209,6 +222,8 @@ static inline void effect_defaults(Effect* e) {
     e->blast.lifetime = 0.8f;
     { const float tv[] = { 0.0f, 0.5f, 0.12f, 9.0f, 0.5f, 2.5f, 1.0f, 0.0f };
       wcurve_init(&e->blast.radius, 4, tv); }
+    { const float tv[] = { 0.0f, 0.0f, 1.0f, 0.0f };   /* flat rise = no z-offset */
+      wcurve_init(&e->blast.rise, 2, tv); }
     e->blast.noise_amp = 0.6f;
     e->blast.noise_seed = 20260101u;
     e->blast.stretch = 1.8f;
@@ -231,6 +246,7 @@ static inline void effect_defaults(Effect* e) {
     e->smoke.buoyancy = 2.8f;      /* stronger plume: reads bigger on the 96-wide stage */
     e->smoke.dissipation = 0.25f;  /* lower: smoke persists long enough to be seen */
     e->smoke.expansion = 0.8f;
+    e->smoke.scale = 1.0f;         /* whole-cloud size multiplier (SIZE slider) */
     e->smoke.grid = 64;
     e->smoke.steps = 40;
     e->smoke.seed = 4242u;
@@ -273,12 +289,16 @@ static inline bool effect_save(const Effect* e, const char* path) {
     fprintf(f, " (light (enabled %d) (lifetime %.9g) (color %.9g %.9g %.9g)",
             e->light.enabled ? 1 : 0, (double)e->light.lifetime,
             (double)e->light.r, (double)e->light.g, (double)e->light.b);
+    fx_write_curve(f, "cr", &e->light.cr);
+    fx_write_curve(f, "cg", &e->light.cg);
+    fx_write_curve(f, "cb", &e->light.cb);
     fx_write_curve(f, "intensity", &e->light.intensity);
     fprintf(f, " (radius %.9g) (offset %.9g %.9g %.9g))\n",
             (double)e->light.radius, (double)e->light.ox, (double)e->light.oy, (double)e->light.oz);
     fprintf(f, " (blast (enabled %d) (lifetime %.9g)",
             e->blast.enabled ? 1 : 0, (double)e->blast.lifetime);
     fx_write_curve(f, "radius", &e->blast.radius);
+    fx_write_curve(f, "rise", &e->blast.rise);
     fprintf(f, " (noise %.9g) (seed %u) (stretch %.9g) (color %.9g %.9g %.9g))\n",
             (double)e->blast.noise_amp, e->blast.noise_seed, (double)e->blast.stretch,
             (double)e->blast.r, (double)e->blast.g, (double)e->blast.b);
@@ -291,8 +311,9 @@ static inline bool effect_save(const Effect* e, const char* path) {
     fprintf(f, " (smoke (enabled %d) (lifetime %.9g)",
             e->smoke.enabled ? 1 : 0, (double)e->smoke.lifetime);
     fx_write_curve(f, "emission", &e->smoke.emission);
-    fprintf(f, " (buoyancy %.9g) (dissipation %.9g) (expansion %.9g) (grid %u) (steps %u) (seed %u) (color %.9g %.9g %.9g)",
+    fprintf(f, " (buoyancy %.9g) (dissipation %.9g) (expansion %.9g) (scale %.9g) (grid %u) (steps %u) (seed %u) (color %.9g %.9g %.9g)",
             (double)e->smoke.buoyancy, (double)e->smoke.dissipation, (double)e->smoke.expansion,
+            (double)e->smoke.scale,
             e->smoke.grid, e->smoke.steps, e->smoke.seed,
             (double)e->smoke.r, (double)e->smoke.g, (double)e->smoke.b);
     /* v2 keys (additive, version stays 1). (solver curl) keeps the v1 model
@@ -435,6 +456,9 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->light.enabled   = fx_bool(s7, L, "enabled", e->light.enabled);
         e->light.lifetime  = fx_real(s7, L, "lifetime", e->light.lifetime);
         fx_color(s7, L, "color", &e->light.r, &e->light.g, &e->light.b);
+        fx_curve(s7, L, "cr", &e->light.cr);
+        fx_curve(s7, L, "cg", &e->light.cg);
+        fx_curve(s7, L, "cb", &e->light.cb);
         fx_curve(s7, L, "intensity", &e->light.intensity);
         e->light.radius    = fx_real(s7, L, "radius", e->light.radius);
         fx_vec3(s7, L, "offset", &e->light.ox, &e->light.oy, &e->light.oz);
@@ -444,6 +468,7 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->blast.enabled   = fx_bool(s7, B, "enabled", e->blast.enabled);
         e->blast.lifetime  = fx_real(s7, B, "lifetime", e->blast.lifetime);
         fx_curve(s7, B, "radius", &e->blast.radius);
+        fx_curve(s7, B, "rise", &e->blast.rise);
         e->blast.noise_amp = fx_real(s7, B, "noise", e->blast.noise_amp);
         e->blast.noise_seed = (uint32_t)fx_int(s7, B, "seed", e->blast.noise_seed);
         e->blast.stretch   = fx_real(s7, B, "stretch", e->blast.stretch);
@@ -468,6 +493,7 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->smoke.buoyancy    = fx_real(s7, K, "buoyancy", e->smoke.buoyancy);
         e->smoke.dissipation = fx_real(s7, K, "dissipation", e->smoke.dissipation);
         e->smoke.expansion   = fx_real(s7, K, "expansion", e->smoke.expansion);
+        e->smoke.scale       = fx_real(s7, K, "scale", e->smoke.scale);
         e->smoke.grid        = (uint32_t)fx_int(s7, K, "grid", e->smoke.grid);
         e->smoke.steps       = (uint32_t)fx_int(s7, K, "steps", e->smoke.steps);
         e->smoke.seed        = (uint32_t)fx_int(s7, K, "seed", e->smoke.seed);
@@ -505,7 +531,10 @@ static inline bool effect_light_at(const Effect* e, const EffectPlay* p, WoolPoi
     out->x = p->ox + e->light.ox;
     out->y = p->oy + e->light.oy;
     out->z = p->oz + e->light.oz;
-    out->r = e->light.r; out->g = e->light.g; out->b = e->light.b;
+    /* base colour x per-channel ramp (cr/cg/cb over normalised lifetime) */
+    out->r = e->light.r * wcurve_eval(&e->light.cr, lt);
+    out->g = e->light.g * wcurve_eval(&e->light.cg, lt);
+    out->b = e->light.b * wcurve_eval(&e->light.cb, lt);
     out->intensity = wcurve_eval(&e->light.intensity, lt);
     return true;
 }
@@ -515,6 +544,14 @@ static inline float effect_blast_radius_at(const Effect* e, const EffectPlay* p)
     if (!e->blast.enabled || !p->active || p->t > e->blast.lifetime) return 0.0f;
     const float lt = e->blast.lifetime > 1e-6f ? p->t / e->blast.lifetime : 1.0f;
     return wcurve_eval(&e->blast.radius, lt);
+}
+
+/** @brief The blast layer's z-rise at time t (0 when expired) — the fireball /
+ *         mushroom stem lifts off over its lifetime. */
+static inline float effect_blast_rise_at(const Effect* e, const EffectPlay* p) {
+    if (!e->blast.enabled || !p->active || p->t > e->blast.lifetime) return 0.0f;
+    const float lt = e->blast.lifetime > 1e-6f ? p->t / e->blast.lifetime : 1.0f;
+    return wcurve_eval(&e->blast.rise, lt);
 }
 
 /** @brief The smoke layer's emission rate at time t (0 when expired). */

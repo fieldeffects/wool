@@ -41,6 +41,7 @@
 #include "smoke.h"
 #include "viewport.h"
 #include "field/plugins/envelope.h"   /* ST_ENVELOPE curve widget (field plugin) */
+#include "svg_icon.h"                 /* SVG icon rasterizer (nanosvg) for the sidebar toggles */
 
 /** @brief Host-side binding between one envelope widget and one Effect curve.
  *         The field plugin owns the points (normalised) and the drag; the host
@@ -119,6 +120,44 @@ static const char wool_init_scm[] = {
     , 0
 };
 
+/* Sidebar toggle icons: the SVG sources from assets/UI/icons are #embed'ed,
+ * so the icons render even with no asset files on disk (the .svg files remain
+ * the source of truth — re-exporting an icon is a recompile). The host looks
+ * them up by basename ("mountain", "graph", …); see wool_icons_svg.
+ * mountain.svg + graph.svg are taken from loom's assets/ui/icons. */
+static const char wool_icon_mountain_svg[] = {
+    #embed "../assets/UI/icons/mountain.svg"
+    , 0
+};
+static const char wool_icon_light_svg[] = {
+    #embed "../assets/UI/icons/light.svg"
+    , 0
+};
+static const char wool_icon_blast_svg[] = {
+    #embed "../assets/UI/icons/blast.svg"
+    , 0
+};
+static const char wool_icon_sparks_svg[] = {
+    #embed "../assets/UI/icons/sparks.svg"
+    , 0
+};
+static const char wool_icon_smoke_svg[] = {
+    #embed "../assets/UI/icons/smoke.svg"
+    , 0
+};
+static const char wool_icon_graph_svg[] = {
+    #embed "../assets/UI/icons/graph.svg"
+    , 0
+};
+static const struct { const char* name; const char* data; } wool_icons_svg[] = {
+    { "mountain", wool_icon_mountain_svg },   /* SCENE toggle */
+    { "light",    wool_icon_light_svg    },
+    { "blast",    wool_icon_blast_svg    },
+    { "sparks",   wool_icon_sparks_svg   },
+    { "smoke",    wool_icon_smoke_svg    },
+    { "graph",    wool_icon_graph_svg    },   /* STATS toggle */
+};
+
 /* --- the app ------------------------------------------------------------------ */
 
 typedef struct {
@@ -138,16 +177,20 @@ typedef struct {
     Entity* fps_box;
     Entity* stats_box;
     Entity* sb[6];                 /* sidebar toggles: scene, light, blast, sparks, smoke, stats */
-    Entity* sc_seed, *sc_regen, *sc_trig, *sc_save, *sc_load, *sc_terrain, *sc_name;
+    Entity* sc_seed, *sc_regen, *sc_trig, *sc_save, *sc_load, *sc_terrain, *sc_name, *sc_retrig;
+    Entity* sc_play, *sc_loop, *sc_time;   /* timeline: PLAY/PAUSE, LOOP, T scrub */
     Entity* lt_en, *lt_r, *lt_g, *lt_b, *lt_int_curve, *lt_radius, *lt_ox, *lt_oy, *lt_oz, *lt_life;
-    Entity* bl_en, *bl_rad_curve, *bl_noise, *bl_seed, *bl_stretch, *bl_r, *bl_g, *bl_b;
+    Entity* lt_cr_curve, *lt_cg_curve, *lt_cb_curve;   /* light colour ramp */
+    Entity* bl_en, *bl_rad_curve, *bl_rise_curve, *bl_noise, *bl_seed, *bl_stretch, *bl_r, *bl_g, *bl_b, *bl_life;
     Entity* sp_en, *sp_count, *sp_life, *sp_spd_curve, *sp_grav, *sp_size, *sp_seed, *sp_r, *sp_g, *sp_b;
-    Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
+    Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_scale, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
     Entity* sm_solver, *sm_iter, *sm_vort, *sm_temp, *sm_obst, *sm_mode, *sm_pert, *sm_pseed, *sm_hoten, *sm_hotr, *sm_hotg, *sm_hotb;
-    bool trig_was, regen_was, save_was, load_was;
+    bool trig_was, regen_was, save_was, load_was, play_was;
+    float tl_last, tl_pushed;     /* timeline scrub bookkeeping (T slider) */
 
     /* envelope widgets (field plugin owns the drag; host only maps values) */
-    WoolEnvBind env[4];            /* light.intensity, blast.radius, sparks.speed, smoke.emission */
+    WoolEnvBind env[8];            /* light.intensity/cr/cg/cb, blast.radius/rise,
+                                    * sparks.speed, smoke.emission */
 
     /* scene */
     WField world;
@@ -167,6 +210,9 @@ typedef struct {
     /* effect */
     Effect fx;
     EffectPlay play;
+    bool retrig;        /* RETRIGGER toggle: ON (default) = a new trigger replaces the
+                         * playing effect; OFF = a click while one is playing is ignored
+                         * (single-instance build — the old effect keeps playing) */
     SmokeTile smoke;
     bool smoke_inited;
     uint64_t smoke_solids_rev;  /* scene_rev the solid mask was built for */
@@ -296,6 +342,7 @@ static inline void wool_read_tuning(Wool* restrict ed) {
     ed->tg.rocks = (uint32_t)wool_s7_int(s7, "wool-scene-rocks", 8);
     ed->tg.material = 1;
     ed->terrain_on = wool_s7_float(s7, "wool-terrain-on", 0) != 0.0f;
+    ed->retrig = wool_s7_float(s7, "wool-retrig", 1) != 0.0f;   /* RETRIGGER default ON */
     ed->noise_seed = (uint32_t)wool_s7_int(s7, "wool-noise-seed", 4242);
     ed->noise_res = (uint32_t)wool_s7_float(s7, "wool-noise-res", 64u);
     snprintf(ed->noise_path, sizeof ed->noise_path, "%s", wool_s7_str(s7, "wool-noise-path", "assets/noise3d"));
@@ -332,7 +379,7 @@ static inline void wool_read_palette(Wool* restrict ed) {
 
 /** @brief Push one Effect curve into its envelope widget as normalised points. */
 static inline void wool_env_push(Wool* restrict ed, int i) {
-    if (i < 0 || i >= 4) return;
+    if (i < 0 || i >= 8) return;
     WoolEnvBind* b = &ed->env[i];
     if (!b->e || !b->c) return;
     const WCurve* c = b->c;
@@ -348,7 +395,7 @@ static inline void wool_env_push(Wool* restrict ed, int i) {
 }
 
 static inline void wool_env_push_all(Wool* restrict ed) {
-    for (int i = 0; i < 4; ++i) wool_env_push(ed, i);
+    for (int i = 0; i < 8; ++i) wool_env_push(ed, i);
 }
 
 /** @brief Plugin change hook: a control point was dragged — write the normalised
@@ -368,6 +415,129 @@ static inline void wool_env_changed(Entity* restrict e, void* user) {
     b->c->n = (int)n;
     ++wool_viewport_fx_gen;
 }
+
+/* --- sidebar toggle icons ------------------------------------------------------- */
+
+static Sprite g_sb_spr[6];       ///< one 2-frame sprite per sidebar toggle
+static bool   g_sb_spr_ok[6];
+static bool   g_sb_spr_icon[6];
+
+/** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
+ *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG
+ *  (wool_icons_svg, #embed'ed; the on-disk assets/UI/icons/<name>.svg next to
+ *  the exe is the fallback), rasterized at exactly side×side so it fills the
+ *  frame with the icon's own proportions (the sprite is 2 px smaller than the
+ *  button and drawn centred in it). The glyph is tinted per frame — OFF with
+ *  tint_off (pal-icon-dim), ON with tint_on (pal-gray): the icons are
+ *  single-colour on transparent, so RGB is replaced by the tint, alpha kept —
+ *  blitted into BOTH frames. Last fallback: procedural filled circle in the
+ *  on-frame. */
+static void wool_sidebar_build_sprite(Sprite* restrict spr, bool* restrict icon_used,
+                                      const char* restrict icon_name, uint32_t side,
+                                      uint32_t tint_off, uint32_t tint_on) {
+    spr->data = (Frame*)calloc(2, sizeof(Frame));
+    spr->width = side;
+    spr->height = side;
+    spr->nframes = 2;
+    for (uint32_t f = 0; f < 2; ++f) {
+        Frame* fr = &spr->data[f];
+        field_frame_init(fr, side, side);
+        field_draw_ltrb_f(fr, &(ltrb32u){ 0, 0, side, side }, BUTTONS);
+        field_draw_ltrb_o(fr, &(ltrb32u){ 0, 0, side, side }, BORDER);
+    }
+    /* 1) embedded SVG (#embed'ed at compile time — works with no assets on disk) */
+    uint8_t* glyph = nullptr;
+    char used[256] = { 0 };
+    for (size_t i = 0; i < sizeof(wool_icons_svg) / sizeof(wool_icons_svg[0]); ++i)
+        if (strcmp(wool_icons_svg[i].name, icon_name) == 0) {
+            glyph = svg_icon_parse_rgba(wool_icons_svg[i].data, side);
+            if (glyph) snprintf(used, sizeof used, "embedded:%s.svg", icon_name);
+            break;
+        }
+    /* 2) on-disk SVG next to the executable (assets/ is copied there at build) */
+    if (!glyph) {
+        char exedir[1024];
+        wool_exe_dir(exedir, sizeof exedir);
+        char path[1200];
+        snprintf(path, sizeof path, "%sassets/UI/icons/%s.svg", exedir, icon_name);
+        glyph = svg_icon_load_rgba(path, side);
+        if (glyph) snprintf(used, sizeof used, "%s", path);
+    }
+    if (glyph) {
+        for (uint32_t f = 0; f < 2; ++f) {
+            const uint32_t tint = (f == 0 ? tint_off : tint_on) >> 8;   /* 0xRRGGBBAA -> rgb */
+            const uint32_t tr = (tint >> 16) & 0xFF, tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
+            for (uint32_t gy = 0; gy < side; ++gy)
+                for (uint32_t gx = 0; gx < side; ++gx) {
+                    const uint8_t* p = glyph + ((size_t)gy * side + gx) * 4;
+                    if (p[3])   /* tint: replace the icon's black rgb, keep its alpha */
+                        field_frame_set(&spr->data[f], gx, gy,
+                            (uint32_t)p[3] |
+                            ((uint32_t)tb << 8) |
+                            ((uint32_t)tg << 16) |
+                            ((uint32_t)tr << 24));
+                }
+        }
+        *icon_used = true;
+        WOOL_ERR("[wool] sidebar: icon %s -> %ux%u sprite, off tint %06x / on tint %06x\n",
+                 used[0] ? used : "?", side, side, tint_off >> 8, tint_on >> 8);
+        free(glyph);
+    } else {
+        const int32_t c = (int32_t)side / 2, r = (int32_t)side / 2 - 2;
+        for (int32_t dy = -r; dy <= r; ++dy)
+            for (int32_t dx = -r; dx <= r; ++dx)
+                if (dx * dx + dy * dy <= r * r)
+                    field_frame_set(&spr->data[1],
+                                    (uint32_t)(c + dx), (uint32_t)(c + dy), ACCENT);
+    }
+}
+
+/** @brief Attach one icon sprite per sidebar toggle (scene, light, blast,
+ *         sparks, smoke, stats). Call once after the init.scm handles are
+ *         read back and BEFORE the first frame is drawn — ST_SPRITE_CHECKBOX
+ *         dereferences the sprite in its draw handler, so it must never be
+ *         null once the entity exists. */
+static void wool_sidebar_attach_sprite(Wool* restrict ed) {
+    if (g_sb_spr_ok[0] || !ed->sb[0]) return;
+    const uint32_t sbw = wool_s7_uid(ed, "sidebar-width");
+    const uint32_t btn = sbw >= 4 ? sbw - 4 : 0;      /* the checkbox (button) side */
+    uint32_t side = btn >= 18 ? btn - 2 : btn;         /* icon = button - 2 px, centred on draw */
+    if (side < 8) side = 8;                          /* never leave the sprite null */
+    /* tints from the palette: ON = pal-gray (field enum GRAY), OFF (dimmed) =
+     * pal-icon-dim — read back from palette.scm */
+    const uint32_t tint_off = wool_s7_color(ed->s7, "pal-icon-dim", 0x3A4E58FFu);
+    const uint32_t tint_on = (uint32_t)GRAY;
+    /* one sprite per toggle, icon by name */
+    const struct { Entity* box; const char* icon; } icons[6] = {
+        { ed->sb[0], "mountain" },   /* SCENE */
+        { ed->sb[1], "light"    },
+        { ed->sb[2], "blast"    },
+        { ed->sb[3], "sparks"   },
+        { ed->sb[4], "smoke"    },
+        { ed->sb[5], "graph"    },   /* STATS */
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (!icons[i].box) continue;
+        wool_sidebar_build_sprite(&g_sb_spr[i], &g_sb_spr_icon[i],
+                                  icons[i].icon, side, tint_off, tint_on);
+        ((Checkbox*)icons[i].box->extension)->sprite = &g_sb_spr[i];
+        icons[i].box->repaint = true;
+        g_sb_spr_ok[i] = true;
+    }
+}
+
+static void wool_sidebar_free_sprite(void) {
+    for (int i = 0; i < 6; ++i) {
+        if (!g_sb_spr_ok[i]) continue;
+        for (uint32_t f = 0; f < g_sb_spr[i].nframes; ++f)
+            field_frame_flush(&g_sb_spr[i].data[f]);
+        free(g_sb_spr[i].data);
+        g_sb_spr[i].data = nullptr;
+        g_sb_spr_ok[i] = false;
+        g_sb_spr_icon[i] = false;
+    }
+}
+
 
 /* --- UI build ------------------------------------------------------------------ */
 
@@ -441,7 +611,11 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sc_save, "wool-sc-save-uid");
     WOOL_ENT(ed->sc_load, "wool-sc-load-uid");
     WOOL_ENT(ed->sc_terrain, "wool-sc-terrain-uid");
+    WOOL_ENT(ed->sc_retrig, "wool-sc-retrig-uid");
     WOOL_ENT(ed->sc_name, "wool-sc-name-uid");
+    WOOL_ENT(ed->sc_play, "wool-sc-play-uid");
+    WOOL_ENT(ed->sc_loop, "wool-sc-loop-uid");
+    WOOL_ENT(ed->sc_time, "wool-sc-time-uid");
     WOOL_ENT(ed->lt_en, "wool-lt-en-uid");
     WOOL_ENT(ed->lt_r, "wool-lt-r-uid");
     WOOL_ENT(ed->lt_g, "wool-lt-g-uid");
@@ -452,14 +626,19 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->lt_oy, "wool-lt-oy-uid");
     WOOL_ENT(ed->lt_oz, "wool-lt-oz-uid");
     WOOL_ENT(ed->lt_life, "wool-lt-life-uid");
+    WOOL_ENT(ed->lt_cr_curve, "wool-lt-cr-curve-uid");
+    WOOL_ENT(ed->lt_cg_curve, "wool-lt-cg-curve-uid");
+    WOOL_ENT(ed->lt_cb_curve, "wool-lt-cb-curve-uid");
     WOOL_ENT(ed->bl_en, "wool-bl-en-uid");
     WOOL_ENT(ed->bl_rad_curve, "wool-bl-rad-curve-uid");
+    WOOL_ENT(ed->bl_rise_curve, "wool-bl-rise-curve-uid");
     WOOL_ENT(ed->bl_noise, "wool-bl-noise-uid");
     WOOL_ENT(ed->bl_seed, "wool-bl-seed-uid");
     WOOL_ENT(ed->bl_stretch, "wool-bl-stretch-uid");
     WOOL_ENT(ed->bl_r, "wool-bl-r-uid");
     WOOL_ENT(ed->bl_g, "wool-bl-g-uid");
     WOOL_ENT(ed->bl_b, "wool-bl-b-uid");
+    WOOL_ENT(ed->bl_life, "wool-bl-life-uid");
     WOOL_ENT(ed->sp_en, "wool-sp-en-uid");
     WOOL_ENT(ed->sp_count, "wool-sp-count-uid");
     WOOL_ENT(ed->sp_life, "wool-sp-life-uid");
@@ -476,6 +655,7 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sm_buoy, "wool-sm-buoy-uid");
     WOOL_ENT(ed->sm_diss, "wool-sm-diss-uid");
     WOOL_ENT(ed->sm_exp, "wool-sm-exp-uid");
+    WOOL_ENT(ed->sm_scale, "wool-sm-scale-uid");
     WOOL_ENT(ed->sm_grid, "wool-sm-grid-uid");
     WOOL_ENT(ed->sm_steps, "wool-sm-steps-uid");
     WOOL_ENT(ed->sm_seed, "wool-sm-seed-uid");
@@ -499,13 +679,17 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     /* wire the envelope widgets to the effect's curves + value ranges; the
      * field plugin owns the points and the drag, the host writes back through
      * wool_env_changed and pushes curve -> widget via wool_env_push_all */
-    const WoolEnvBind binds[4] = {
-        { ed->lt_int_curve, &ed->fx.light.intensity, 0.0f, 16.0f },
-        { ed->bl_rad_curve, &ed->fx.blast.radius,    0.0f, 12.0f },
-        { ed->sp_spd_curve, &ed->fx.sparks.speed,     0.0f, 24.0f },
-        { ed->sm_emi_curve, &ed->fx.smoke.emission,  0.0f,  2.0f },
+    const WoolEnvBind binds[8] = {
+        { ed->lt_int_curve,  &ed->fx.light.intensity, 0.0f, 16.0f },
+        { ed->lt_cr_curve,   &ed->fx.light.cr,        0.0f,  2.0f },
+        { ed->lt_cg_curve,   &ed->fx.light.cg,        0.0f,  2.0f },
+        { ed->lt_cb_curve,   &ed->fx.light.cb,        0.0f,  2.0f },
+        { ed->bl_rad_curve,  &ed->fx.blast.radius,    0.0f, 12.0f },
+        { ed->bl_rise_curve, &ed->fx.blast.rise,     -5.0f, 40.0f },
+        { ed->sp_spd_curve,  &ed->fx.sparks.speed,     0.0f, 24.0f },
+        { ed->sm_emi_curve,  &ed->fx.smoke.emission,  0.0f,  2.0f },
     };
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < 8; ++i) {
         ed->env[i] = binds[i];
         if (!ed->env[i].e) continue;
         field_env_set_changed(ed->env[i].e, wool_env_changed, &ed->env[i]);
@@ -542,6 +726,9 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
         vext->pan_x = (float)colw * 0.5f;
         wool_viewport_set_size(ed->viewport, w, h);
     }
+
+    /* attach the icon sprites to the sidebar toggles (before the first draw) */
+    wool_sidebar_attach_sprite(ed);
 }
 
 /* --- scene build ---------------------------------------------------------------- */
@@ -596,10 +783,28 @@ static inline void wool_noise_load(Wool* restrict ed) {
 
 /* --- effect trigger + step ------------------------------------------------------- */
 
+/** @brief Sum of the enabled layer lifetimes — the effect's total duration. */
+static inline float wool_fx_maxlife(const Wool* restrict ed) {
+    float maxlife = 0.0f;
+    if (ed->fx.light.enabled)  maxlife = fmaxf(maxlife, ed->fx.light.lifetime);
+    if (ed->fx.blast.enabled)  maxlife = fmaxf(maxlife, ed->fx.blast.lifetime);
+    if (ed->fx.sparks.enabled) maxlife = fmaxf(maxlife, ed->fx.sparks.lifetime);
+    if (ed->fx.smoke.enabled)  maxlife = fmaxf(maxlife, ed->fx.smoke.lifetime);
+    return maxlife;
+}
+
 static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
+    /* RETRIGGER off + one already playing: keep the old effect playing
+     * (single-instance build — a multi-instance engine is out of scope here) */
+    if (!ed->retrig && ed->play.active) {
+        WOOL_LOG("[wool] TRIGGER ignored (retrig off, effect playing)\n");
+        return;
+    }
     ed->play.active = true;
     ed->play.t = 0.0f;
+    ed->tl_last = 0.0f; ed->tl_pushed = -1.0f;   /* force the T slider back to 0 */
     ed->play.ox = x; ed->play.oy = y; ed->play.oz = z;
+    ed->play.has_origin = true;
     ed->sim_acc = 0.0f;
     /* sparks spawn buffer (seeded from the blast noise seed) */
     const uint32_t n = ed->fx.sparks.count;
@@ -612,8 +817,11 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
     /* (re)init the smoke tile if the grid resolution changed or it never ran */
     const uint32_t gn = ed->fx.smoke.grid < 32 ? 32 : (ed->fx.smoke.grid > 96 ? 96 : ed->fx.smoke.grid);
     /* tile half-extent: base 16 (was 8 — the effect read as a tiny dot on the
-     * 96-wide stage) + expansion*lifetime so a bigger/longer smoke still fits */
-    const float half = 16.0f + ed->fx.smoke.expansion * ed->fx.smoke.lifetime + 4.0f;
+     * 96-wide stage) + expansion*lifetime so a bigger/longer smoke still fits.
+     * SIZE scales the whole cloud: the tile box grows with it, so the
+     * tile-relative sim below scales the visible cloud proportionally */
+    const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
+    const float half = (16.0f + ed->fx.smoke.expansion * ed->fx.smoke.lifetime + 4.0f) * sc;
     const float bmin[3] = { x - half, y - half, z - half * 0.6f };
     const float bmax[3] = { x + half, y + half, z + half * 1.6f };
     if (!ed->smoke_inited || ed->smoke.n != gn) {
@@ -712,8 +920,10 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
                             ? ed->play.t / ed->fx.smoke.lifetime : 1.0f;
         ns_make_params(&p, &ed->smoke, &ed->fx.smoke, org, rate, dt, phase);
         /* emission coupled to the blast radius so the smoke ball is a visible
-         * fraction of the stage (was 1 + br/2, emit_speed 6) */
-        p.emit_radius = 3.0f + br;
+         * fraction of the stage (was 1 + br/2, emit_speed 6); SIZE scales the
+         * injection sphere with the tile (which wool_trigger already grew) */
+        const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
+        p.emit_radius = (3.0f + br) * sc;
         p.emit_speed = 8.0f;
         p.dissipation = diss;
 #if defined(WOOL_RENDERER_VULKAN)
@@ -727,9 +937,10 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
         WOOL_ZONE_END(); }
     } else {
         /* (solver curl): the v1 fake — kept as loom's far-field LOD impostor */
-        const float er = 1.0f + br * 0.5f;
+        const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
+        const float er = (1.0f + br * 0.5f) * sc;
         if (rate > 0.0f)
-            smoke_inject(&ed->smoke, org, er, rate, dt, 6.0f);
+            smoke_inject(&ed->smoke, org, er, rate * sc * sc * sc, dt, 6.0f);
         FxSmoke fxs = ed->fx.smoke;
         fxs.dissipation = diss;
         { WOOL_ZONE("smoke_step_curl");
@@ -760,7 +971,18 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
     const bool was_active = ed->play.active;
     ed->smoke_alpha = (ed->smoke_inited && ed->fx.smoke.enabled)
                       ? effect_smoke_alpha_at(&ed->fx, &ed->play) : 0.0f;
-    if (ed->play.active) ed->play.t += dt;
+    /* timeline: PAUSE freezes t (the sim accumulator below keeps running but
+     * emission rate evaluates at the frozen t, so nothing is injected); LOOP
+     * wraps the whole timeline and replays from the last trigger point */
+    if (ed->play.active && !ed->play.paused) ed->play.t += dt;
+    const float maxlife = wool_fx_maxlife(ed);
+    if (ed->play.active && ed->play.loop && ed->play.t > maxlife + 0.05f) {
+        const float ox = ed->play.ox, oy = ed->play.oy, oz = ed->play.oz;
+        const bool retrig = ed->retrig;
+        ed->retrig = true;               /* the wrap replays exactly one explosion */
+        wool_trigger(ed, ox, oy, oz);
+        ed->retrig = retrig;
+    }
     /* fixed 30 Hz sim accumulator (perf pass); guard against spiral of death */
     ed->sim_acc += dt;
     int guard = 0;
@@ -791,17 +1013,13 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
     const float br = effect_blast_radius_at(&ed->fx, &ed->play);
     if (br > 0.0f) {
         WOOL_ZONE("blast_build");
+        const float rise = effect_blast_rise_at(&ed->fx, &ed->play);
         blast_build(&ed->blast_mesh,
-                    (const float[3]){ ed->play.ox, ed->play.oy, ed->play.oz },
+                    (const float[3]){ ed->play.ox, ed->play.oy, ed->play.oz + rise },
                     br, ed->fx.blast.stretch, ed->fx.blast.noise_amp,
                     ed->fx.blast.noise_seed, &ed->noise);
         WOOL_ZONE_END();
     }
-    float maxlife = 0.0f;
-    if (ed->fx.light.enabled)  maxlife = fmaxf(maxlife, ed->fx.light.lifetime);
-    if (ed->fx.blast.enabled)  maxlife = fmaxf(maxlife, ed->fx.blast.lifetime);
-    if (ed->fx.sparks.enabled) maxlife = fmaxf(maxlife, ed->fx.sparks.lifetime);
-    if (ed->fx.smoke.enabled)  maxlife = fmaxf(maxlife, ed->fx.smoke.lifetime);
     if (ed->play.t > maxlife + 0.05f) {
         ed->play.active = false;
         ed->point_count = 1;
@@ -877,6 +1095,46 @@ static inline bool wool_pick_at(Wool* restrict ed, int sx, int sy, WoolHit* rest
     return wool_pick(&ray, meshes, nm, aabbs, out);
 }
 
+/** @brief Timeline scrub: jump the effect to time t. The analytic layers
+ *         (light/blast/sparks) evaluate at any t directly; the smoke tile is
+ *         forward-only, so seeking = reset + fast-forward at the FIXED 30 Hz
+ *         step (same cadence as the live loop, so the NS state matches).
+ *         Keeps the paused state — scrubbing never starts playback by itself. */
+static inline void wool_seek(Wool* restrict ed, float t) {
+    const float maxlife = wool_fx_maxlife(ed);
+    if (t < 0.0f) t = 0.0f;
+    if (t > maxlife) t = maxlife;
+    if (!ed->play.has_origin) {
+        /* scrubbing before any TRIGGER: preview at the viewport centre, like TRIGGER */
+        const int cx = (int)(ed->viewport->bounds.l + ed->viewport->bounds.r) / 2;
+        const int cy = (int)(ed->viewport->bounds.t + ed->viewport->bounds.b) / 2;
+        WoolHit hit;
+        if (wool_pick_at(ed, cx, cy, &hit)) wool_trigger(ed, hit.px, hit.py, hit.pz);
+        else wool_trigger(ed, 0.0f, 0.0f, 6.0f);
+    } else {
+        /* force a tile reset at the current origin (bypass the retrig gate) */
+        const bool retrig = ed->retrig;
+        ed->retrig = true;
+        wool_trigger(ed, ed->play.ox, ed->play.oy, ed->play.oz);
+        ed->retrig = retrig;
+    }
+    ed->play.active = true;
+    /* fast-forward the smoke tile to t at the fixed step */
+    if (ed->smoke_inited && ed->fx.smoke.enabled) {
+        const int steps = (int)(t / WOOL_SIM_DT);
+        for (int i = 0; i < steps; ++i) {
+            ed->play.t = (float)(i + 1) * WOOL_SIM_DT;
+            wool_smoke_fixed_step(ed, WOOL_SIM_DT);
+        }
+    }
+    ed->play.t = t;
+    ed->tl_last = t;
+    ed->tl_pushed = t;
+    ++wool_viewport_fx_gen;
+    if (ed->viewport) ed->viewport->repaint = true;
+    if (ed->field) ed->field->repaint = true;
+}
+
 /* --- save / load ------------------------------------------------------------------- */
 
 static inline bool wool_file_exists(const char* path) {
@@ -934,6 +1192,7 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->bl_noise, ed->fx.blast.noise_amp);
     WOOL_SET(ed->bl_seed, (float)ed->fx.blast.noise_seed);
     WOOL_SET(ed->bl_stretch, ed->fx.blast.stretch);
+    WOOL_SET(ed->bl_life, ed->fx.blast.lifetime);
     WOOL_SET(ed->bl_r, ed->fx.blast.r);
     WOOL_SET(ed->bl_g, ed->fx.blast.g);
     WOOL_SET(ed->bl_b, ed->fx.blast.b);
@@ -951,6 +1210,7 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->sm_buoy, ed->fx.smoke.buoyancy);
     WOOL_SET(ed->sm_diss, ed->fx.smoke.dissipation);
     WOOL_SET(ed->sm_exp, ed->fx.smoke.expansion);
+    WOOL_SET(ed->sm_scale, ed->fx.smoke.scale);
     WOOL_SET(ed->sm_grid, (float)ed->fx.smoke.grid);
     WOOL_SET(ed->sm_steps, (float)ed->fx.smoke.steps);
     WOOL_SET(ed->sm_seed, (float)ed->fx.smoke.seed);
@@ -1035,6 +1295,35 @@ static inline void wool_poll_rack(Wool* restrict ed) {
         }
         ed->load_was = down;
     }
+    if (ed->sc_retrig)   /* RETRIGGER toggle: off = an old effect keeps playing */
+        ed->retrig = ed->sc_retrig->value[CP_COARSE] > 0.5f;
+    /* timeline: PLAY/PAUSE, LOOP, T scrub */
+    if (ed->sc_play) {
+        const bool down = ed->sc_play->value[CP_COARSE] > 0.5f;
+        if (down && !ed->play_was) {
+            if (!ed->play.active) {
+                /* PLAY before any TRIGGER: start at the viewport centre */
+                const int cx = (int)(ed->viewport->bounds.l + ed->viewport->bounds.r) / 2;
+                const int cy = (int)(ed->viewport->bounds.t + ed->viewport->bounds.b) / 2;
+                WoolHit hit;
+                float x = 0.0f, y = 0.0f, z = 6.0f;
+                if (wool_pick_at(ed, cx, cy, &hit)) { x = hit.px; y = hit.py; z = hit.pz; }
+                wool_trigger(ed, x, y, z);
+            } else {
+                ed->play.paused = !ed->play.paused;
+            }
+        }
+        ed->play_was = down;
+    }
+    if (ed->sc_loop) ed->play.loop = ed->sc_loop->value[CP_COARSE] > 0.5f;
+    if (ed->sc_time) {
+        const float v = wool_slider_val(ed->sc_time);
+        /* seek only on USER drags (field->pressed owns the slider); host
+         * pushes just update the bookkeeping */
+        const bool user = ed->field && ed->field->pressed == ed->sc_time;
+        if (user && fabsf(v - ed->tl_last) > 1e-6f) wool_seek(ed, v);
+        ed->tl_last = v;
+    }
     if (ed->lt_en) fx->light.enabled = ed->lt_en->value[CP_COARSE] > 0.5f;
     if (ed->lt_r) fx->light.r = wool_slider_val(ed->lt_r);
     if (ed->lt_g) fx->light.g = wool_slider_val(ed->lt_g);
@@ -1048,6 +1337,7 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->bl_noise) fx->blast.noise_amp = wool_slider_val(ed->bl_noise);
     if (ed->bl_seed) fx->blast.noise_seed = (uint32_t)wool_slider_val(ed->bl_seed);
     if (ed->bl_stretch) fx->blast.stretch = wool_slider_val(ed->bl_stretch);
+    if (ed->bl_life) fx->blast.lifetime = fmaxf(0.05f, wool_slider_val(ed->bl_life));
     if (ed->bl_r) fx->blast.r = wool_slider_val(ed->bl_r);
     if (ed->bl_g) fx->blast.g = wool_slider_val(ed->bl_g);
     if (ed->bl_b) fx->blast.b = wool_slider_val(ed->bl_b);
@@ -1065,6 +1355,7 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->sm_buoy) fx->smoke.buoyancy = wool_slider_val(ed->sm_buoy);
     if (ed->sm_diss) fx->smoke.dissipation = wool_slider_val(ed->sm_diss);
     if (ed->sm_exp) fx->smoke.expansion = wool_slider_val(ed->sm_exp);
+    if (ed->sm_scale) fx->smoke.scale = fmaxf(0.05f, wool_slider_val(ed->sm_scale));
     if (ed->sm_grid) fx->smoke.grid = (uint32_t)wool_slider_val(ed->sm_grid);
     if (ed->sm_steps) fx->smoke.steps = (uint32_t)wool_slider_val(ed->sm_steps);
     if (ed->sm_seed) fx->smoke.seed = (uint32_t)wool_slider_val(ed->sm_seed);
@@ -1086,6 +1377,17 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->sm_hotr) fx->smoke.hot[0] = wool_slider_val(ed->sm_hotr);
     if (ed->sm_hotg) fx->smoke.hot[1] = wool_slider_val(ed->sm_hotg);
     if (ed->sm_hotb) fx->smoke.hot[2] = wool_slider_val(ed->sm_hotb);
+    /* push the timeline position into the T slider while playing (never while
+     * the user is dragging it) */
+    if (ed->sc_time && ed->field && ed->field->pressed != ed->sc_time) {
+        const float v = ed->play.active ? ed->play.t : 0.0f;
+        if (fabsf(v - ed->tl_pushed) > 0.05f) {
+            ed->sc_time->value[CP_COARSE] = v;
+            ed->sc_time->value[CP_FINE] = 0.0f;
+            ed->sc_time->repaint = true;
+            ed->tl_pushed = v;
+        }
+    }
 }
 
 static inline Entity* wool_find_readout(Entity* restrict slider) {

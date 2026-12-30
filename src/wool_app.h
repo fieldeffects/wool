@@ -166,12 +166,14 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         const double pump_t0 = wool_now();
 #endif
         const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active || ed.smoke_alive;
-        if (had_work) {
+        /* OPT: always wait until the next frame deadline (SDL_WaitEventTimeout
+         * still wakes immediately on input). The old fixed 100 ms sleep when
+         * idle capped the idle loop at ~10 fps and added 100 ms input latency. */
+        {
             const double wait = next_frame - wool_now();
             wool_pump_events(&ed, wait > 0.0 ? (int)(wait * 1000.0) + 1 : 0);
-        } else {
-            wool_pump_events(&ed, 100);
         }
+        (void)had_work;
 #if defined(WOOL_PERF)
         pf_pump = (wool_now() - pump_t0) * 1e3;
         const double mid_t0 = wool_now();
@@ -212,6 +214,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         if (!active) {
             fps_frames = 0;
             fps_t0 = wool_now();
+            next_frame = wool_now() + frame_interval;   /* keep the idle poll at refresh rate */
             continue;
         }
         const bool scene = ed.field->repaint;
@@ -446,6 +449,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
     noisevol_free(&ed.noise);
     if (ed.smoke_inited) smoke_free(&ed.smoke);
     free(ed.sparks);
+    wool_sidebar_free_sprite();
     free(ed.zbuf);
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
@@ -486,6 +490,22 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     effect_defaults(&ed.fx);
     wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
+    /* Clamp the layer lifetimes so the expire + smoke-fade checks complete
+     * inside the 200-frame budget — AND write them into the rack widgets,
+     * because wool_poll_rack re-reads the widgets into ed.fx every frame
+     * (the s7-declared widget defaults, e.g. blast LIFE=6, would otherwise
+     * stretch maxlife past the loop). WOOL_HEADLESS_FULLFX=1 keeps the full
+     * defaults for late-frame captures. */
+    if (!getenv("WOOL_HEADLESS_FULLFX")) {
+        ed.fx.light.lifetime = 1.2f;
+        ed.fx.blast.lifetime = 0.8f;
+        ed.fx.sparks.lifetime = 1.5f;
+        ed.fx.smoke.lifetime = 3.0f;
+        if (ed.lt_life) ed.lt_life->value[CP_COARSE] = 1.2f;
+        if (ed.bl_life) ed.bl_life->value[CP_COARSE] = 0.8f;
+        if (ed.sp_life) ed.sp_life->value[CP_COARSE] = 1.5f;
+        if (ed.sm_life) ed.sm_life->value[CP_COARSE] = 3.0f;
+    }
     wool_noise_load(&ed);
     wool_scene_build(&ed);
     g_sw_wool = &ed;
@@ -1121,6 +1141,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     noisevol_free(&ed.noise);
     if (ed.smoke_inited) smoke_free(&ed.smoke);
     free(ed.sparks);
+    wool_sidebar_free_sprite();
     free(ed.zbuf);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);

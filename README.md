@@ -33,6 +33,19 @@ asset). The **TRIGGER** button (or a click in the viewport) plays the
 currently authored effect on the surface point under the cursor. The rack
 panels (declared in s7) tune the effect; **SAVE** exports it.
 
+The sidebar toggles carry **SVG icons** (`assets/UI/icons/*.svg`,
+`#embed`'ed at compile time and rasterized by `src/svg_icon.h`/nanosvg into
+2-frame sprite checkboxes — the on-disk files next to the exe are the
+fallback). The SCENE panel has a **timeline** — PLAY/PAUSE, LOOP (replays
+the last trigger point), a **T** scrub slider (the analytic layers evaluate
+at any t; the smoke tile re-seeks by fixed-step fast-forward), and a
+**RETRIGGER** toggle (on: a new trigger replaces the playing effect; off:
+the click is ignored while one plays — wool is single-instance). The LIGHT
+panel has per-channel **colour ramp** curves (cr/cg/cb), the BLAST panel a
+**RISE** curve (fireball z-offset over lifetime) + LIFE, and the SMOKE
+panel a **SIZE** slider (`scale` — grows the tile box and the injection
+sphere together, so the whole cloud scales).
+
 ### Effect model — stage 1: a rack, not a node editor
 
 An effect is a time-parameterized composition of four layers, each driven by
@@ -100,13 +113,15 @@ solver keys: `(solver ns) (mode mushroom) (hot …) (obstacles 1) (iterations 60
 ((version 1)
  (name "explosion_corrosive")
  (light (enabled 1) (lifetime 1.2) (color 1.0 0.55 0.2)
-        (intensity ((0 9) (0.15 4) (1 0))) (radius 10) (offset (0 0 1.5)))
+        (intensity ((0 9) (0.15 4) (1 0))) (radius 10) (offset (0 0 1.5))
+        (cr ((0 1) (1 1))) (cg ((0 1) (1 1))) (cb ((0 1) (1 1))))  ; colour ramps
  (blast (enabled 1) (lifetime 0.8) (radius ((0 0.5) (0.12 7) (0.5 2) (1 0)))
-        (noise 0.6) (seed 20260101) (stretch 1.8) (color 1.0 0.8 0.4))
+        (noise 0.6) (seed 20260101) (stretch 1.8) (color 1.0 0.8 0.4)
+        (rise ((0 0) (1 0))))                                     ; z-offset curve
  (sparks (enabled 1) (lifetime 1.5) (count 220) (speed ((0 14) (1 6)))
          (gravity 9) (size 0.35) (seed 777) (color 1.0 0.7 0.3))
  (smoke (enabled 1) (lifetime 3) (emission ((0 1) (0.3 0.6) (1 0)))
-        (buoyancy 2.2) (dissipation 0.35) (expansion 0.5)
+        (buoyancy 2.2) (dissipation 0.35) (expansion 0.5) (scale 1)
         (grid 64) (steps 32) (seed 4242) (color 0.25 0.24 0.26)
         ;; v2 solver keys — ALL OPTIONAL, version stays 1, old files load
         ;; unchanged (missing keys keep the solver defaults):
@@ -119,6 +134,8 @@ solver keys: `(solver ns) (mode mushroom) (hot …) (obstacles 1) (iterations 60
         (mode burst)           ; burst | plume | mushroom
         (perturb 0.2)          ; injection noise amplitude (RT seeding)
         (perturb-seed 20260130)))
+ ;; (scale …) on smoke, (rise …) on blast and (cr/cg/cb …) on light are also
+ ;; optional keys (defaults 1 / flat 0 / flat 1) — same version-1 rule.
 ```
 
 An association list with `(version 1)` first, named blocks per layer, curves

@@ -18,7 +18,7 @@
          (gravity 9) (size 0.35) (seed 31337) (color 1 0.75 0.35))
  (smoke (enabled 1) (lifetime 5)
         (emission ((0 1) (0.25 0.9) (0.6 0.5) (1 0)))
-        (buoyancy 3) (dissipation 0.15) (expansion 1.2)
+        (buoyancy 3) (dissipation 0.15) (expansion 1.2) (scale 1)
         (grid 64) (steps 40) (seed 4242) (color 0.32 0.3 0.33)
         ;; --- v2 solver keys ---
         (solver ns)            ; ns | curl (curl = v1 fake, loom's far-field LOD impostor)
