@@ -5,13 +5,17 @@
  * extracted dual-grid meshes.
  *
  * Per pixel: build the ortho view ray from the camera rows, march the smoke
- * AABB with a BOUNDED step count (ubo.box.w), sample the density 3D
- * texture, light each sample ANALYTICALLY (ambient + sun + point lights with
- * distance falloff — NO shadow-map lookups, by design), accumulate
- * absorption/emission, and soft-fade against the opaque depth (sampled from
- * the mesh pass's MSAA depth, sample 0).
+ * AABB with a BOUNDED step count (ubo.box.w), sample the (density, temp) cell
+ * SSBO with a MANUAL trilinear (v2: the sim writes a vec2 cell[] SSBO — the
+ * GPU sim's buffer directly, or a per-frame CPU-tile mirror; temperature
+ * rides in .y, so no second texture is needed — see docs/perf-v2.md), light
+ * each sample ANALYTICALLY (ambient + sun + point lights with distance
+ * falloff — NO shadow-map lookups, by design), accumulate absorption/
+ * emission, and soft-fade against the opaque depth (sampled from the mesh
+ * pass's MSAA depth, sample 0). The smoke tint lerps cool -> hot by the
+ * sampled temperature when the effect authors a (hot ...) colour.
  *
- * Cost: steps x pixels x (1 trilinear fetch + light math) — measured in
+ * Cost: steps x pixels x (1 manual trilinear + light math) — measured in
  * wool-debug.log [perf], not guessed.
  */
 
@@ -21,14 +25,16 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4 camW;        /* wx wy wz zr  (depth row + half-range) */
     vec4 boxMin;      /* xyz: smoke AABB min, w: sigma (extinction) */
     vec4 boxMax;      /* xyz: smoke AABB max, w: steps (bounded) */
-    vec4 tint;        /* rgb: smoke tint, w: envelope alpha in [0,1] (fades to 0) */
+    vec4 tint;        /* rgb: smoke tint (cool), w: envelope alpha in [0,1] */
+    vec4 tint2;       /* rgb: HOT tint (v2), w: has_hot — lerp by sampled temp */
+    vec4 grid;        /* x: grid resolution n (cell SSBO is n^3 vec2) */
     vec4 params;      /* x: ambient, y: sun intensity, z: width, w: height */
     vec4 sun;         /* xyz: dir toward the sun, w: intensity */
     vec4 points[4];    /* point lights: xyz pos, w intensity */
     vec4 pcols[4];    /* point lights: rgb + w: radius */
 } ubo;
 
-layout(set = 0, binding = 1) uniform sampler3D densityTex;   /* R8 density volume */
+layout(set = 0, binding = 1) readonly buffer CellBuf { vec2 cell[]; }; /* n^3: (density, temp) */
 layout(set = 0, binding = 2) uniform sampler2DMS depthTex; /* mesh-pass MSAA depth (soft fade) */
 layout(set = 0, binding = 3) uniform sampler2D snTex;      /* SN node stencil (viewport clip) */
 
@@ -45,6 +51,29 @@ vec3 unproject(vec2 s, float t) {
     float v = (s.y - ubo.camV.w) / dot(ubo.camV.xyz, ubo.camV.xyz);
     float w = t / dot(ubo.camW.xyz, ubo.camW.xyz);
     return u * ubo.camU.xyz + v * ubo.camV.xyz + w * ubo.camW.xyz;
+}
+
+/* Manual trilinear over the cell SSBO — the IDENTICAL fixed op order as
+ * ns_tri in src/smoke.h / smoke_sample_density (world->local [0,1] clamp,
+ * then grid coords l*(n-1), x0=int(q), x1=min(x0+1,n-1), lerp x, y, z):
+ * gp is already in grid coords. Returns (density, temp). */
+vec2 tri_cell(vec3 gp, uint n) {
+    float n1 = float(n - 1);
+    vec3 q = clamp(gp, vec3(0.0), vec3(n1));
+    int x0 = int(q.x), y0 = int(q.y), z0 = int(q.z);
+    int x1 = x0 + 1 < int(n) ? x0 + 1 : x0;
+    int y1 = y0 + 1 < int(n) ? y0 + 1 : y0;
+    int z1 = z0 + 1 < int(n) ? z0 + 1 : z0;
+    float ax = q.x - float(x0), ay = q.y - float(y0), az = q.z - float(z0);
+    #define GC(X, Y, Z) (cell[(uint(Z) * n + uint(Y)) * n + uint(X)])
+    vec2 c00 = GC(x0, y0, z0) + (GC(x1, y0, z0) - GC(x0, y0, z0)) * ax;
+    vec2 c10 = GC(x0, y1, z0) + (GC(x1, y1, z0) - GC(x0, y1, z0)) * ax;
+    vec2 c01 = GC(x0, y0, z1) + (GC(x1, y0, z1) - GC(x0, y0, z1)) * ax;
+    vec2 c11 = GC(x0, y1, z1) + (GC(x1, y1, z1) - GC(x0, y1, z1)) * ax;
+    vec2 c0 = c00 + (c10 - c00) * ay;
+    vec2 c1 = c01 + (c11 - c01) * ay;
+    #undef GC
+    return c0 + (c1 - c0) * az;
 }
 
 void main() {
@@ -88,10 +117,21 @@ void main() {
     for (uint k = 0u; k < K && T > 0.01; ++k) {
         float tt = t0 + (float(k) + 0.5) * ds;
         vec3 wpos = o + dir * tt;
-        /* density sample in box-local [0,1]^3 */
+        /* density+temp sample: box-local [0,1]^3 -> grid coords l*(n-1),
+         * manual trilinear from the cell SSBO (same chain as the SW path) */
         vec3 lp = (wpos - ubo.boxMin.xyz) / max(ubo.boxMax.xyz - ubo.boxMin.xyz, vec3(1e-6));
-        float dens = texture(densityTex, lp).r;
+        lp = clamp(lp, vec3(0.0), vec3(1.0));
+        uint gn = uint(ubo.grid.x) > 0u ? uint(ubo.grid.x) : 1u;
+        vec2 dt = tri_cell(lp * (float(gn) - 1.0), gn);
+        float dens = dt.x;
         if (dens <= 1e-5) continue;
+        /* v2 hot tint: lerp cool (tint.rgb) -> hot (tint2.rgb) by the sampled
+         * temperature when the effect authored a (hot ...) colour */
+        vec3 tintc = ubo.tint.rgb;
+        if (ubo.tint2.w > 0.5) {
+            float m = clamp(dt.y, 0.0, 1.0);
+            tintc = ubo.tint.rgb + (ubo.tint2.rgb - ubo.tint.rgb) * m;
+        }
         /* analytic light per sample: ambient + sun + point lights (no shadows) */
         vec3 li = vec3(amb + 0.5 * ubo.params.y * ubo.sun.w);
         for (uint i = 0u; i < 4u; ++i) {
@@ -122,7 +162,7 @@ void main() {
          * so alpha==0 renders nothing (fade to alpha 0, controlled by the
          * emission envelope in the SMOKE panel) */
         float seg = sigma * dens * ds * fade * ubo.tint.w;
-        acc += T * seg * li * ubo.tint.rgb;
+        acc += T * seg * li * tintc;
         T *= exp(-seg);
     }
     if (T >= 0.999) { outColor = vec4(0.0); return; }

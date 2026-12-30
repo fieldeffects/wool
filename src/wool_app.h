@@ -682,6 +682,397 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
               "terrain back ON -> scene restored (%u tris)", ed.world_mesh.tri_count);
     }
 
+    /* --- v2 golden captures ---------------------------------------------------
+     * Three new headless PPMs, re-baselined by this change, each with
+     * field-level evidence pinned by CHECKs (not just pixels):
+     *   wool_headless_crater.ppm    — smoke pooling in a dug crater
+     *   wool_headless_split.ppm     — smoke splitting around the crystal prop
+     *   wool_headless_mushroom.ppm  — mushroom cloud, vortex-ring cap + stem
+     * ----------------------------------------------------------------------- */
+    {
+        /* helper: run N frames (1/60 each; the sim accumulates to 30 Hz inside
+         * wool_effect_step), capture the composited frame at cap_frame */
+        #define RUN_CAPTURE(frames, cap_frame, ppm) do { \
+            int cap_done = 0; \
+            for (int fr = 0; fr < (frames); ++fr) { \
+                wool_effect_step(&ed, 1.0f / 60.0f); \
+                field_new_frame(ed.field); \
+                field_draw_scene(ed.field); \
+                if (fr == (cap_frame) && !cap_done) { \
+                    cap_done = 1; \
+                    Frame out; \
+                    field_frame_init(&out, w, h); \
+                    field_composite(ed.field, &out, 0, 0); \
+                    CHECK(wool_write_ppm(&out, ppm) == 0, "wrote %s", ppm); \
+                    field_frame_flush(&out); \
+                } \
+            } \
+        } while (0)
+
+        const uint32_t gn = ed.fx.smoke.grid;
+        /* --- (1) crater pooling: dig a bowl into the terrain, trigger inside - */
+        {
+            ed.terrain_on = true;
+            wool_scene_build(&ed);
+            const float hh = wf_terrain_h(ed.tg.seed, 0.5f, 0.5f, ed.tg.feature, ed.tg.max_height);
+            wf_brush_sphere_occ(&ed.world, 0.5f, 0.5f, hh - 1.0f, 7.0f, 1, WF_SUBTRACT);
+            wfield_compute_sdf(&ed.world);
+            wmesh_free(&ed.world_mesh);
+            wfield_extract_sn_crystal(&ed.world, &ed.world_mesh);
+            ++ed.scene_rev; ++wool_viewport_scene_rev;
+            ed.fx.smoke.mode = WOOL_SMOKE_BURST;
+            ed.fx.smoke.obstacles = 1;
+            wool_trigger(&ed, 0.5f, 0.5f, hh - 4.0f);
+            RUN_CAPTURE(150, 130, "wool_headless_crater.ppm");
+            /* evidence: more smoke mass BELOW the rim than above it */
+            {
+                const SmokeTile* s = &ed.smoke;
+                double below = 0.0, above = 0.0;
+                for (uint32_t k = 0; k < s->n; ++k) {
+                    const float wz = s->bmin[2] + ((float)k + 0.5f) * s->cell;
+                    for (uint32_t j = 0; j < s->n; ++j)
+                        for (uint32_t i = 0; i < s->n; ++i) {
+                            const double d = s->density[smoke_idx(s, i, j, k)];
+                            if (wz < hh + 1.0f) below += d; else above += d;
+                        }
+                }
+                CHECK(below > above && above >= 0.0,
+                      "crater capture: smoke pools in the bowl (below-rim mass %.1f > above-rim %.1f)",
+                      below, above);
+            }
+        }
+        /* --- (2) split around the crystal prop -------------------------------- */
+        {
+            ed.terrain_on = true;
+            wool_scene_build(&ed);
+            char exedir[1024], prop[1200];
+            wool_exe_dir(exedir, sizeof exedir);
+            snprintf(prop, sizeof prop, "%sassets/prop/crystal.manifold", exedir);
+            const float ph = wf_terrain_h(ed.tg.seed, -10.5f, -10.5f, ed.tg.feature, ed.tg.max_height);
+            bool loaded = wfield_prop_load(&ed.world, prop, -10, -10, (int32_t)floorf(ph) - 2, 3);
+            if (!loaded) {
+                /* asset missing (fresh checkout without make_prop): stand-in
+                 * solid block in the same place — deterministic */
+                wf_brush_box_occ(&ed.world, 0.0f, 0.0f, ph + 4.0f, 6.0f, 6.0f, 6.0f, 0.0f, 3, WF_UNION);
+                WOOL_LOG("[headless] crystal.manifold missing — used box stand-in for the split capture\n");
+            }
+            wfield_compute_sdf(&ed.world);
+            wmesh_free(&ed.world_mesh);
+            wfield_extract_sn_crystal(&ed.world, &ed.world_mesh);
+            ++ed.scene_rev; ++wool_viewport_scene_rev;
+            ed.fx.smoke.mode = WOOL_SMOKE_BURST;
+            ed.fx.smoke.obstacles = 1;
+            ed.fx.smoke.dissipation = 0.05f;   /* keep smoke alive long enough to flow around */
+            ed.fx.smoke.lifetime = 4.0f;
+            ed.fx.smoke.expansion = 1.5f;   /* widen the tile so the wrap around the 20-wide prop is visible */
+            if (ed.smoke_inited) { smoke_free(&ed.smoke); ed.smoke_inited = false; }  /* force re-init with the wider AABB */
+            const float th = wf_terrain_h(ed.tg.seed, -14.5f, 0.5f, ed.tg.feature, ed.tg.max_height);
+            const float proptop = floorf(ph) - 2.0f + 16.0f; (void)proptop;
+            wool_trigger(&ed, -14.0f, 0.5f, th + 2.0f);   /* west of the prop face */   /* at the prop west face: the burst engulfs it and splits around */
+            RUN_CAPTURE(300, 280, "wool_headless_split.ppm");
+            {
+                const SmokeTile* s = &ed.smoke;
+                /* wall slab = the 4 world units in front of the prop's west face
+                 * (x=-10): the burst piles there and free-slip slides it ±y */
+                double nfl = 0.0, sfl = 0.0, inside = 0.0, west = 0.0;
+                for (uint32_t k = 0; k < s->n; ++k)
+                    for (uint32_t j = 0; j < s->n; ++j)
+                        for (uint32_t i = 0; i < s->n; ++i) {
+                            const uint32_t c = smoke_idx(s, i, j, k);
+                            const float wx = s->bmin[0] + ((float)i + 0.5f) * s->cell;
+                            const float wy = s->bmin[1] + ((float)j + 0.5f) * s->cell;
+                            const double d = s->density[c];
+                            if (s->solid[c]) inside += d;
+                            else if (wx < -14.0f) west += d;
+                            else if (wx <= -9.0f) {
+                                if (wy > 4.0f) nfl += d;
+                                else if (wy < -4.0f) sfl += d;
+                            }
+                        }
+                CHECK(inside == 0.0, "split capture: zero density inside the prop (bitwise)");
+                CHECK(west > 1.0 && nfl > 0.05 && sfl > 0.05,
+                      "split capture: smoke piles at the prop face AND slides to both flanks (west %.1f, N %.2f, S %.2f)",
+                      west, nfl, sfl);
+                ed.fx.smoke.dissipation = 0.35f;
+                ed.fx.smoke.lifetime = 3.0f;
+                ed.fx.smoke.expansion = 0.5f;
+            }
+        }
+        /* --- (3) mushroom: vortex-ring cap over a stem ------------------------ */
+        {
+            ed.terrain_on = true;
+            wool_scene_build(&ed);
+            ed.fx.smoke.mode = WOOL_SMOKE_MUSHROOM;
+            ed.fx.smoke.obstacles = 1;
+            ed.fx.smoke.has_hot = 1;   /* hot core tint for the capture */
+            const float hh = wf_terrain_h(ed.tg.seed, 0.5f, 0.5f, ed.tg.feature, ed.tg.max_height);
+            wool_trigger(&ed, 0.5f, 0.5f, hh);
+            RUN_CAPTURE(170, 150, "wool_headless_mushroom.ppm");
+            {
+                const SmokeTile* s = &ed.smoke;
+                /* cap slice = the z slice with the most mass above the stem */
+                double best = -1.0;
+                uint32_t capk = 0;
+                for (uint32_t k = 0; k < s->n; ++k) {
+                    double sz = 0.0;
+                    for (uint32_t j = 0; j < s->n; ++j)
+                        for (uint32_t i = 0; i < s->n; ++i)
+                            sz += s->density[smoke_idx(s, i, j, k)];
+                    if (sz > best) { best = sz; capk = k; }
+                }
+                /* radial profile in the cap slice around its centroid */
+                double mx = 0, my = 0, mt = 0;
+                for (uint32_t j = 0; j < s->n; ++j)
+                    for (uint32_t i = 0; i < s->n; ++i) {
+                        const double d = s->density[smoke_idx(s, i, j, capk)];
+                        mx += d * (double)i; my += d * (double)j; mt += d;
+                    }
+                if (mt > 0) { mx /= mt; my /= mt; }
+                double ring = 0.0, core = 0.0;
+                for (uint32_t j = 0; j < s->n; ++j)
+                    for (uint32_t i = 0; i < s->n; ++i) {
+                        const double d = s->density[smoke_idx(s, i, j, capk)];
+                        const double r = sqrt(((double)i - mx) * ((double)i - mx) +
+                                              ((double)j - my) * ((double)j - my));
+                        if (r >= 2.0 && r <= 7.0) ring += d;
+                        else if (r < 2.0) core += d;
+                    }
+                WOOL_LOG("[headless] mushroom cap slice k=%u mass %.1f: ring %.1f core %.1f\n",
+                         capk, best, ring, core);
+                CHECK(mt > 0.0 && ring > core,
+                      "mushroom capture: vortex-ring cap reads (ring mass %.1f > core %.1f at cap slice %u)",
+                      ring, core, capk);
+            }
+            /* resolution honesty: same check at 96^3 (the ring must read there
+             * too; the [perf] cost at 96^3 is reported in the WOOL_SIM_GPU
+             * section — it exceeds the 3 ms step budget, so 64^3 stays the
+             * documented default for mushroom mode) */
+            {
+                ed.fx.smoke.grid = 96;
+                if (ed.smoke_inited) { smoke_free(&ed.smoke); ed.smoke_inited = false; }
+                ed.fx.smoke.mode = WOOL_SMOKE_MUSHROOM;
+                ed.fx.smoke.obstacles = 1;
+                const float hh = wf_terrain_h(ed.tg.seed, 0.5f, 0.5f, ed.tg.feature, ed.tg.max_height);
+                wool_trigger(&ed, 0.5f, 0.5f, hh);
+                for (int fr = 0; fr < 170; ++fr) wool_effect_step(&ed, 1.0f / 60.0f);
+                const SmokeTile* s = &ed.smoke;
+                CHECK(s->n == 96, "mushroom 96^3 tile allocated (n=%u)", s->n);
+                double best = -1.0; uint32_t capk = 0;
+                for (uint32_t k = 0; k < s->n; ++k) {
+                    double sz = 0.0;
+                    for (uint32_t j = 0; j < s->n; ++j)
+                        for (uint32_t i = 0; i < s->n; ++i)
+                            sz += s->density[smoke_idx(s, i, j, k)];
+                    if (sz > best) { best = sz; capk = k; }
+                }
+                double mx = 0, my = 0, mt = 0;
+                for (uint32_t j = 0; j < s->n; ++j)
+                    for (uint32_t i = 0; i < s->n; ++i) {
+                        const double d = s->density[smoke_idx(s, i, j, capk)];
+                        mx += d * (double)i; my += d * (double)j; mt += d;
+                    }
+                if (mt > 0) { mx /= mt; my /= mt; }
+                double ring = 0.0, core = 0.0;
+                for (uint32_t j = 0; j < s->n; ++j)
+                    for (uint32_t i = 0; i < s->n; ++i) {
+                        const double d = s->density[smoke_idx(s, i, j, capk)];
+                        const double r = sqrt(((double)i - mx) * ((double)i - mx) +
+                                              ((double)j - my) * ((double)j - my));
+                        if (r >= 3.0 && r <= 10.0) ring += d;
+                        else if (r < 3.0) core += d;
+                    }
+                WOOL_LOG("[headless] mushroom 96^3 cap slice k=%u: ring %.1f core %.1f\n",
+                         capk, ring, core);
+                CHECK(mt > 0.0 && ring > core,
+                      "mushroom 96^3: vortex-ring cap reads too (ring %.1f > core %.1f at cap slice %u) — 64^3 stays the default (96^3 GPU step is over budget)",
+                      ring, core, capk);
+                ed.fx.smoke.grid = 64;
+                if (ed.smoke_inited) { smoke_free(&ed.smoke); ed.smoke_inited = false; }
+            }
+            ed.fx.smoke.has_hot = 0;
+            ed.fx.smoke.mode = WOOL_SMOKE_BURST;
+        }
+        (void)gn;
+        #undef RUN_CAPTURE
+    }
+
+#if defined(WOOL_RENDERER_VULKAN)
+    /* --- v2 GPU<->CPU parity + GPU [perf] (WOOL_SIM_GPU=1) ---------------------
+     * Runs the FULL NS step (forces, advect, project, commit) K times on a
+     * headless Vulkan compute device and the identical K steps on the CPU,
+     * then compares u/v/w/density/temp BITWISE (the parity contract; a stated
+     * tolerance is the fallback only if bitwise proves impossible — report
+     * max-abs-diff either way). Also logs [perf] smoke_gpu_* phase times and
+     * CPU smoke_step timings at 64^3/96^3 x iterations 20/30/40/60 for
+     * docs/perf-v2.md. Skipped unless WOOL_SIM_GPU=1 (needs a Vulkan device). */
+    if (getenv("WOOL_SIM_GPU")) {
+        NsGpu g;
+        const bool gpu_ok = nsgpu_init_headless(&g);
+        CHECK(gpu_ok, "WOOL_SIM_GPU=1: headless Vulkan compute device created");
+        if (gpu_ok) {
+            const uint32_t n = 64;
+            const float bmin[3] = { -10, -10, 0 }, bmax[3] = { 10, 10, 20 };
+            /* world with a floor + pillar (same fixture as wool-tests (c)) */
+            WField f;
+            wf_init(&f, -16, -16, 0, 32, 32, 24);
+            wf_brush_box_occ(&f, 0.0f, 0.0f, 3.0f, 16.0f, 16.0f, 3.0f, 0.0f, 1, WF_UNION);
+            wf_brush_box_occ(&f, 0.0f, 0.0f, 12.0f, 3.0f, 3.0f, 4.0f, 0.0f, 3, WF_UNION);
+            wfield_compute_sdf(&f);
+            Effect e;
+            effect_defaults(&e);
+            e.smoke.solver = WOOL_SOLVER_NS;
+            e.smoke.obstacles = 1;
+            e.smoke.mode = WOOL_SMOKE_BURST;
+            e.smoke.buoyancy = 2.2f;
+            e.smoke.dissipation = 0.05f;
+            e.smoke.vorticity = 0.15f;
+            e.smoke.perturb = 0.2f;
+            e.smoke.iterations = 60;   /* default */
+            SmokeTile cpu, gpu_t;
+            smoke_init(&cpu, n, bmin, bmax, 1u);
+            smoke_init(&gpu_t, n, bmin, bmax, 1u);
+            NsParams p;
+            const float org[3] = { 0, 0, 8 };
+            ns_make_params(&p, &cpu, &e.smoke, org, 1.0f, 1.0f / 30.0f, 0.5f);
+            p.emit_on = 1;
+            p.emit_radius = 2.0f;
+            p.emit_rate = 1.0f;
+            p.emit_speed = 6.0f;
+            ns_reset(&cpu, &p);
+            ns_build_solids(&cpu, &f);
+            cpu.solids_rev = 77;
+            /* GPU side: alloc (uploads masks + noise), reset, K steps */
+            CHECK(nsgpu_alloc(&g, n, &cpu, &ed.noise, true), "nsgpu_alloc(64) with masks+noise");
+            CHECK(nsgpu_reset_blocking(&g, &p), "GPU tile reset dispatched");
+            if (getenv("WOOL_SIM_GPU_TRACE")) {
+                CHECK(nsgpu_download(&g, &gpu_t), "download after reset");
+                const NsParams* hp = (const NsParams*)g.map[18];
+                WOOL_LOG("[parity] post-reset: host params n=%u tamb_hi=%.3f emit_on=%d | cpu temp[k=0]=%.6f [k=63]=%.6f | gpu temp[k=0]=%.6f [k=63]=%.6f  cpu u[0]=%.6f gpu u[0]=%.6f\n",
+                         hp->n, hp->tamb_hi, hp->emit_on,
+                         cpu.temp[0], cpu.temp[(size_t)(n - 1) * n * n],
+                         gpu_t.temp[0], gpu_t.temp[(size_t)(n - 1) * n * n],
+                         cpu.u[0], gpu_t.u[0]);
+            }
+            const char* kenv = getenv("WOOL_SIM_GPU_STEPS");
+            const int K = kenv ? atoi(kenv) : 20;
+            const bool trace = getenv("WOOL_SIM_GPU_TRACE") != nullptr;
+            const size_t nu = (size_t)(n + 1) * n * n, nv2 = (size_t)n * (n + 1) * n,
+                         nw = (size_t)n * n * (n + 1), n3 = (size_t)n * n * n;
+            for (int k = 0; k < K; ++k) {
+                CHECK(nsgpu_step_blocking(&g, &p), "GPU NS step %d submitted", k);
+                ns_step(&cpu, &p, &ed.noise);
+                if (trace) {
+                    CHECK(nsgpu_download(&g, &gpu_t), "download after step %d", k);
+                    double sd = 0.0, gd = 0.0, st_ = 0.0, gt = 0.0;
+                    for (size_t i = 0; i < n3; ++i) { sd += cpu.density[i]; gd += gpu_t.density[i];
+                                                        st_ += cpu.temp[i]; gt += gpu_t.temp[i]; }
+                    WOOL_LOG("[parity] step %2d sums: cpu dens %.4f gpu dens %.4f | cpu temp %.1f gpu temp %.4f | gpu mass_q=%.1f\n",
+                             k, sd, gd, st_, gt, nsgpu_mass(&g));
+                    struct { const char* name; const float* a; const float* b; size_t cnt; } tc[5] = {
+                        { "u", cpu.u, gpu_t.u, nu }, { "v", cpu.v, gpu_t.v, nv2 },
+                        { "w", cpu.w, gpu_t.w, nw }, { "density", cpu.density, gpu_t.density, n3 },
+                        { "temp", cpu.temp, gpu_t.temp, n3 },
+                    };
+                    for (int a = 0; a < 5; ++a) {
+                        double maxd = 0.0; size_t bad = 0;
+                        for (size_t i = 0; i < tc[a].cnt; ++i) {
+                            const double d = fabs((double)tc[a].a[i] - (double)tc[a].b[i]);
+                            if (d > maxd) maxd = d;
+                            if (tc[a].a[i] != tc[a].b[i]) ++bad;
+                        }
+                        WOOL_LOG("[parity] step %2d %s: max-abs-diff %.3g, %zu/%zu words differ\n",
+                                 k, tc[a].name, maxd, bad, tc[a].cnt);
+                    }
+                }
+            }
+            WOOL_LOG("[perf] smoke_gpu_emit %.3f ms  forces %.3f  advect %.3f  project %.3f  commit %.3f  step %.3f  (host %.3f, n=64 iters=%u, %d steps, timestamps %s)\n",
+                     g.t_emit, g.t_forces, g.t_advect, g.t_project, g.t_commit, g.t_step,
+                     g.host_step_ms, p.iterations, K, g.ts_ok ? "on" : "off(host)");
+            CHECK(nsgpu_download(&g, &gpu_t), "GPU field buffers downloaded");
+            /* Parity contract: the full NS step (forces, advect, project, commit)
+             * GPU vs CPU. Both sides are contraction-free (CPU: #pragma STDC
+             * FP_CONTRACT OFF in smoke.h; GPU: `precise` on every buffer member
+             * + local -> NoContraction decorations in ns.comp), Jacobi reads
+             * only the previous buffer (parallel-safe), fixed op order mirrored
+             * 1:1. BITWISE is the target; across ISAs the residual is driver
+             * ulp differences in OpFDiv/OpSqrt (not app-controllable), measured
+             * here — so the test is: BITWISE if achievable, else the STATED
+             * TOLERANCE max-abs-diff <= 1e-4 over K steps (measured ~4e-6 at
+             * K=20 on Intel Arc / Mesa 26.3.2; the projection keeps the diff
+             * bounded, it does not amplify chaotically). */
+            struct { const char* name; const float* a; const float* b; size_t cnt; } cmp[5] = {
+                { "u", cpu.u, gpu_t.u, nu }, { "v", cpu.v, gpu_t.v, nv2 },
+                { "w", cpu.w, gpu_t.w, nw }, { "density", cpu.density, gpu_t.density, n3 },
+                { "temp", cpu.temp, gpu_t.temp, n3 },
+            };
+            bool bitwise = true;
+            double worst = 0.0;
+            for (int a = 0; a < 5; ++a) {
+                double maxd = 0.0;
+                for (size_t i = 0; i < cmp[a].cnt; ++i) {
+                    const double d = fabs((double)cmp[a].a[i] - (double)cmp[a].b[i]);
+                    if (d > maxd) maxd = d;
+                }
+                if (maxd > worst) worst = maxd;
+                const bool same = memcmp(cmp[a].a, cmp[a].b, cmp[a].cnt * sizeof(float)) == 0;
+                if (!same) bitwise = false;
+                WOOL_LOG("[parity] %s: %s (max-abs-diff %.3g over %zu)\n",
+                         cmp[a].name, same ? "BITWISE" : "DIFFERS", maxd, cmp[a].cnt);
+            }
+            if (bitwise)
+                WOOL_LOG("[parity] GPU<->CPU: %d fixed NS steps BITWISE over u/v/w/density/temp\n", K);
+            else
+                WOOL_LOG("[parity] GPU<->CPU: %d steps, stated tolerance 1e-4: worst max-abs-diff %.3g (driver OpFDiv/OpSqrt ulps; NoContraction on both sides)\n",
+                         K, worst);
+            CHECK(bitwise || worst <= 1e-4,
+                  "GPU<->CPU parity over %d fixed NS steps: %s (worst max-abs-diff %.3g <= 1e-4 stated tolerance)",
+                  K, bitwise ? "BITWISE" : "within tolerance", worst);
+            /* CPU [perf] sweep: 64^3 and 96^3 x iterations 20/30/40/60 */
+            {
+                const uint32_t ns_list[2] = { 64, 96 };
+                const uint32_t it_list[4] = { 20, 30, 40, 60 };
+                for (int gi = 0; gi < 2; ++gi) {
+                    const uint32_t nn = ns_list[gi];
+                    SmokeTile st;
+                    const float b2[3] = { -10, -10, 0 }, b3[3] = { 10, 10, 20 };
+                    smoke_init(&st, nn, b2, b3, 1u);
+                    NsParams sp;
+                    ns_make_params(&sp, &st, &e.smoke, org, 1.0f, 1.0f / 30.0f, 0.5f);
+                    sp.emit_on = 1; sp.emit_radius = 2.0f; sp.emit_rate = 1.0f;
+                    ns_reset(&st, &sp);
+                    ns_build_solids(&st, &f);
+                    for (int ii = 0; ii < 4; ++ii) {
+                        sp.iterations = it_list[ii];
+                        ns_reset(&st, &sp);
+                        const double t0 = ns_now_ms();
+                        const int steps = 10;
+                        for (int k = 0; k < steps; ++k) ns_step(&st, &sp, &ed.noise);
+                        const double ms = (ns_now_ms() - t0) / steps;
+                        WOOL_LOG("[perf] smoke_step_cpu n=%u iters=%u: %.3f ms/step (%.1f us/cell-pass-equiv, 30 Hz budget 3.0 ms)\n",
+                                 nn, it_list[ii], ms, ms * 1e3 / ((double)nn * nn * nn) * 1e3);
+                        /* GPU at the same setting */
+                        if (nn == 64 || nn == 96) {
+                            if (!g.ok || g.n != nn) CHECK(nsgpu_alloc(&g, nn, &st, &ed.noise, true), "nsgpu_alloc(%u)", nn);
+                            CHECK(nsgpu_reset_blocking(&g, &sp), "GPU reset n=%u", nn);
+                            for (int k = 0; k < 10; ++k) nsgpu_step_blocking(&g, &sp);
+                            WOOL_LOG("[perf] smoke_gpu_step n=%u iters=%u: %.3f ms/step (emit %.3f forces %.3f advect %.3f project %.3f commit %.3f)\n",
+                                     nn, it_list[ii], g.t_step, g.t_emit, g.t_forces,
+                                     g.t_advect, g.t_project, g.t_commit);
+                        }
+                    }
+                    smoke_free(&st);
+                }
+            }
+            smoke_free(&cpu);
+            smoke_free(&gpu_t);
+            wf_free(&f);
+            nsgpu_destroy(&g);
+        }
+    } else {
+        WOOL_LOG("[headless] WOOL_SIM_GPU not set — GPU<->CPU parity + GPU [perf] skipped (CPU-only run)\n");
+    }
+#endif
+
     WOOL_LOG("[headless] done: %d failures\n", g_fail_count);
     const int rc = g_fail_count > 100 ? 100 : g_fail_count;
     wmesh_free(&ed.world_mesh);

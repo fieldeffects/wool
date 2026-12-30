@@ -30,7 +30,7 @@
 #include "wmesh.h"
 #include "effect.h"
 #include "smoke.h"
-#include "fxinst.h"    /* FxInst + WOOL_MAX_FX — preview_gpu_frame takes the instance array */
+#include "nsgpu.h"   /* v2 NS smoke compute sim (owns RendererContext types) */
 
 #include <time.h>
 
@@ -106,7 +106,9 @@ typedef struct {
     float camW[4];       /* wx wy wz zr (depth row + half-range) */
     float boxMin[4];     /* smoke AABB min xyz, w sigma (extinction) */
     float boxMax[4];     /* smoke AABB max xyz, w step count (bounded) */
-    float tint[4];       /* rgb smoke tint */
+    float tint[4];       /* rgb smoke tint (cool), w envelope alpha */
+    float tint2[4];      /* rgb HOT tint (v2), w has_hot — lerp cool->hot by sampled temp */
+    float grid[4];       /* x smoke grid resolution n (cell SSBO is n^3 vec2) */
     float params[4];     /* x ambient, y sun intensity, z width, w height */
     float sun[4];        /* xyz dir toward sun, w intensity */
     float points[4][4];
@@ -167,42 +169,62 @@ typedef struct {
     VkPipeline            overlay_pipeline;
     VkDescriptorSet       overlay_set;
 
-    /* sparks: instanced billboards inside the mesh pass (one slot per FxInst) */
+    /* sparks: instanced billboards inside the mesh pass */
     VkDescriptorSetLayout spark_dsl;
     VkPipelineLayout      spark_layout;
     VkPipeline            spark_pipeline;
-    VkBuffer              spark_ubo_buf[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    VkDeviceMemory        spark_ubo_mem[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    void*                 spark_ubo_map[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    VkDescriptorSet       spark_sets[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    PGMeshBuf             spark_buf;      /* WSpark records, uploaded per trigger (instances appended) */
+    VkBuffer              spark_ubo_buf[VK_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory        spark_ubo_mem[VK_MAX_FRAMES_IN_FLIGHT];
+    void*                 spark_ubo_map[VK_MAX_FRAMES_IN_FLIGHT];
+    VkDescriptorSet       spark_sets[VK_MAX_FRAMES_IN_FLIGHT];
+    PGMeshBuf             spark_buf;      /* WSpark records, uploaded per trigger */
     VkBuffer              quad_buf;       /* 6 x vec2 corners */
     VkDeviceMemory        quad_mem;
     void*                 quad_map;
-    uint32_t              spark_count[WOOL_MAX_FX];   /* per-instance instance-count */
-    uint32_t              spark_base[WOOL_MAX_FX];    /* per-instance firstInstance offset */
+    uint32_t              spark_count;
 
-    /* smoke: fullscreen raymarch inside the backend render pass (one slot per FxInst) */
+    /* smoke: fullscreen raymarch inside the backend render pass. v2: the
+     * raymarch samples the (density, temp) cell SSBO directly — binding 1 of
+     * smoke_sets points at EITHER the GPU sim's cell buffer (NsGpu binding 3,
+     * zero per-frame upload) OR a per-frame uploaded mirror of the CPU tile
+     * (rc_buf, used when the sim runs on the CPU or the device has no compute
+     * path). Temperature rides in .y of the same vec2 (one buffer, no second
+     * texture — see docs/perf-v2.md). */
     VkDescriptorSetLayout smoke_dsl;
     VkPipelineLayout      smoke_layout;
     VkPipeline            smoke_pipeline;
-    VkBuffer              smoke_ubo_buf[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    VkDeviceMemory        smoke_ubo_mem[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    void*                 smoke_ubo_map[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    VkDescriptorSet       smoke_sets[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    VkImage               dens_img[WOOL_MAX_FX];    /* R8, n^3 */
-    VkDeviceMemory        dens_mem[WOOL_MAX_FX];
-    VkImageView           dens_view[WOOL_MAX_FX];
-    VkSampler             dens_sampler;
-    VkBuffer              dens_stage[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];   /* per-slot staging for the 3D upload */
-    VkDeviceMemory        dens_stage_mem[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    void*                 dens_stage_map[VK_MAX_FRAMES_IN_FLIGHT][WOOL_MAX_FX];
-    uint32_t              dens_n[WOOL_MAX_FX];      /* texture resolution */
-    uint32_t              dens_rev[WOOL_MAX_FX];    /* SmokeTile.rev last uploaded */
-    VkImageLayout         dens_layout[WOOL_MAX_FX];
-    bool                  smoke_on[WOOL_MAX_FX];    /* smoke drawn this frame */
+    VkBuffer              smoke_ubo_buf[VK_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory        smoke_ubo_mem[VK_MAX_FRAMES_IN_FLIGHT];
+    void*                 smoke_ubo_map[VK_MAX_FRAMES_IN_FLIGHT];
+    VkDescriptorSet       smoke_sets[VK_MAX_FRAMES_IN_FLIGHT];
+    VkBuffer              rc_buf;         /* device-local vec2 cell[] mirror of the CPU tile, n^3*8 */
+    VkDeviceMemory        rc_mem;
+    VkBuffer              rc_stage[VK_MAX_FRAMES_IN_FLIGHT];   /* per-slot staging for the upload */
+    VkDeviceMemory        rc_stage_mem[VK_MAX_FRAMES_IN_FLIGHT];
+    void*                 rc_stage_map[VK_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceSize          rc_stage_cap;
+    uint32_t              rc_n;           /* mirror resolution */
+    uint32_t              rc_rev;         /* SmokeTile.rev last uploaded */
+    VkBuffer              smoke_cell_buf; /* buffer currently bound at smoke binding 1 */
+    int                   smoke_src;      /* 0 none, 1 GPU sim SSBO, 2 CPU mirror rc_buf */
+    bool                  smoke_on;       /* smoke drawn this frame */
 
-    PGMeshBuf world, blast[WOOL_MAX_FX];
+    /* v2 NS compute sim on this device (deferred recording: the app's sim
+     * step runs before renderer_begin_frame, so the dispatches are queued in
+     * ns_pending[] here and recorded at the top of preview_gpu_frame) */
+    NsGpu                 ns;
+    bool                  ns_ready;       /* nsgpu_init_shared + pipeline created */
+    bool                  ns_alloc;       /* field buffers allocated for ns_n */
+    uint32_t              ns_n;
+    uint64_t              ns_solids_rev;  /* solids_rev the GPU masks were built for */
+    bool                  ns_sim_used;    /* a step/reset was queued this session */
+    NsParams              ns_pending[4];  /* fixed 30 Hz steps per frame (guard 4) */
+    int                   ns_pending_n;
+    bool                  ns_reset_pending;
+    NsParams              ns_reset_params;
+    double                ns_record_ms;   /* host time spent recording dispatches ([perf] only) */
+
+    PGMeshBuf world, blast;
     WoolAabb  world_aabb;
     uint32_t  world_aabb_rev;
 } PreviewGpu;
@@ -762,10 +784,12 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
     vkDestroyShaderModule(dev, kfs, nullptr);
     if (r != VK_SUCCESS) return false;
 
-    /* --- smoke pipeline (inside the backend render pass, after the overlay) --- */
+    /* --- smoke pipeline (inside the backend render pass, after the overlay) ---
+     * binding 1 is the (density,temp) cell SSBO the raymarch trilerps from
+     * (v2: GPU sim buffer or CPU-tile mirror — written by pg_write_smoke_sets) */
     VkDescriptorSetLayoutBinding mb[4] = {
         { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-        { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
         { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
         { 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
     };
@@ -816,14 +840,15 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
     if (r != VK_SUCCESS) return false;
 
     /* --- descriptor pool + sets --- */
-    VkDescriptorPoolSize ps[2] = {
+    VkDescriptorPoolSize ps[3] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * VK_MAX_FRAMES_IN_FLIGHT },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * VK_MAX_FRAMES_IN_FLIGHT + 4 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_MAX_FRAMES_IN_FLIGHT },
     };
     VkDescriptorPoolCreateInfo dp = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = (1 + 2 * WOOL_MAX_FX) * VK_MAX_FRAMES_IN_FLIGHT + 1,
-        .poolSizeCount = 2, .pPoolSizes = ps,
+        .maxSets = 4 * VK_MAX_FRAMES_IN_FLIGHT + 1,
+        .poolSizeCount = 3, .pPoolSizes = ps,
     };
     if (vkCreateDescriptorPool(dev, &dp, nullptr, &g->pool) != VK_SUCCESS) return false;
     {
@@ -837,26 +862,24 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
         if (vkAllocateDescriptorSets(dev, &sa, g->sets) != VK_SUCCESS) return false;
     }
     {
-        VkDescriptorSetLayout layouts[VK_MAX_FRAMES_IN_FLIGHT * WOOL_MAX_FX];
-        for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT * WOOL_MAX_FX; ++i) layouts[i] = g->spark_dsl;
+        VkDescriptorSetLayout layouts[VK_MAX_FRAMES_IN_FLIGHT];
+        for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) layouts[i] = g->spark_dsl;
         VkDescriptorSetAllocateInfo sa = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = g->pool,
-            .descriptorSetCount = VK_MAX_FRAMES_IN_FLIGHT * WOOL_MAX_FX,
+            .descriptorPool = g->pool, .descriptorSetCount = VK_MAX_FRAMES_IN_FLIGHT,
             .pSetLayouts = layouts,
         };
-        if (vkAllocateDescriptorSets(dev, &sa, &g->spark_sets[0][0]) != VK_SUCCESS) return false;
+        if (vkAllocateDescriptorSets(dev, &sa, g->spark_sets) != VK_SUCCESS) return false;
     }
     {
-        VkDescriptorSetLayout layouts[VK_MAX_FRAMES_IN_FLIGHT * WOOL_MAX_FX];
-        for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT * WOOL_MAX_FX; ++i) layouts[i] = g->smoke_dsl;
+        VkDescriptorSetLayout layouts[VK_MAX_FRAMES_IN_FLIGHT];
+        for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) layouts[i] = g->smoke_dsl;
         VkDescriptorSetAllocateInfo sa = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = g->pool,
-            .descriptorSetCount = VK_MAX_FRAMES_IN_FLIGHT * WOOL_MAX_FX,
+            .descriptorPool = g->pool, .descriptorSetCount = VK_MAX_FRAMES_IN_FLIGHT,
             .pSetLayouts = layouts,
         };
-        if (vkAllocateDescriptorSets(dev, &sa, &g->smoke_sets[0][0]) != VK_SUCCESS) return false;
+        if (vkAllocateDescriptorSets(dev, &sa, g->smoke_sets) != VK_SUCCESS) return false;
     }
     {
         VkDescriptorSetAllocateInfo sa = {
@@ -877,27 +900,15 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
     if (vkCreateSampler(dev, &rsi, nullptr, &g->resolve_sampler) != VK_SUCCESS) return false;
     if (vkCreateSampler(dev, &rsi, nullptr, &g->sn_sampler) != VK_SUCCESS) return false;
     if (vkCreateSampler(dev, &rsi, nullptr, &g->depth_sampler) != VK_SUCCESS) return false;
-    VkSamplerCreateInfo dsi = {
-        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
-        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .minLod = 0, .maxLod = 0,
-    };
-    if (vkCreateSampler(dev, &dsi, nullptr, &g->dens_sampler) != VK_SUCCESS) return false;
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
         if (!pg_buffer(ctx, sizeof(PGpuUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                        &g->ubo_buf[i], &g->ubo_mem[i], &g->ubo_map[i])) return false;
-        for (int k = 0; k < WOOL_MAX_FX; ++k) {
-            if (!pg_buffer(ctx, sizeof(SparkUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                           &g->spark_ubo_buf[i][k], &g->spark_ubo_mem[i][k], &g->spark_ubo_map[i][k])) return false;
-            if (!pg_buffer(ctx, sizeof(SmokeUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                           &g->smoke_ubo_buf[i][k], &g->smoke_ubo_mem[i][k], &g->smoke_ubo_map[i][k])) return false;
-        }
+        if (!pg_buffer(ctx, sizeof(SparkUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                       &g->spark_ubo_buf[i], &g->spark_ubo_mem[i], &g->spark_ubo_map[i])) return false;
+        if (!pg_buffer(ctx, sizeof(SmokeUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                       &g->smoke_ubo_buf[i], &g->smoke_ubo_mem[i], &g->smoke_ubo_map[i])) return false;
     }
-    /* mesh sets: UBO + shadow sampler; spark sets: UBO (one per instance slot) */
+    /* mesh sets: UBO + shadow sampler; spark sets: UBO */
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
         VkDescriptorBufferInfo bi = { g->ubo_buf[i], 0, sizeof(PGpuUBO) };
         VkDescriptorImageInfo sii = { g->shadow_sampler, g->shadow_view,
@@ -911,15 +922,13 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sii },
         };
         vkUpdateDescriptorSets(dev, 2, ws, 0, nullptr);
-        for (int k = 0; k < WOOL_MAX_FX; ++k) {
-            VkDescriptorBufferInfo kbi = { g->spark_ubo_buf[i][k], 0, sizeof(SparkUBO) };
-            VkWriteDescriptorSet kws = {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->spark_sets[i][k],
-                .dstBinding = 0, .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &kbi,
-            };
-            vkUpdateDescriptorSets(dev, 1, &kws, 0, nullptr);
-        }
+        VkDescriptorBufferInfo kbi = { g->spark_ubo_buf[i], 0, sizeof(SparkUBO) };
+        VkWriteDescriptorSet kws = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->spark_sets[i],
+            .dstBinding = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &kbi,
+        };
+        vkUpdateDescriptorSets(dev, 1, &kws, 0, nullptr);
     }
     /* spark quad corners */
     if (!pg_buffer(ctx, 6 * 2 * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
@@ -930,146 +939,130 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
         };
         memcpy(g->quad_map, corners, sizeof corners);
     }
-    /* smoke density staging buffers (own, per frame slot AND instance slot, so
-     * layer uploads can't clobber them and in-flight frames don't race) */
-    for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i)
-        for (int k = 0; k < WOOL_MAX_FX; ++k)
-            if (!pg_buffer(ctx, 64u * 64u * 64u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           &g->dens_stage[i][k], &g->dens_stage_mem[i][k], &g->dens_stage_map[i][k])) return false;
-    for (int k = 0; k < WOOL_MAX_FX; ++k) g->dens_layout[k] = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
 
-/* --- density 3D texture ---------------------------------------------------------- */
+/* --- smoke cell SSBO (density,temp) — GPU sim buffer or CPU-tile mirror ---------- */
 
-static inline void pg_destroy_density(PreviewGpu* restrict g, RendererContext* restrict ctx, int slot) {
+static inline void pg_destroy_cells(PreviewGpu* restrict g, RendererContext* restrict ctx) {
     VkDevice dev = ctx->device;
-    if (g->dens_view[slot]) vkDestroyImageView(dev, g->dens_view[slot], nullptr);
-    if (g->dens_img[slot])  vkDestroyImage(dev, g->dens_img[slot], nullptr);
-    if (g->dens_mem[slot])  vkFreeMemory(dev, g->dens_mem[slot], nullptr);
-    g->dens_view[slot] = VK_NULL_HANDLE; g->dens_img[slot] = VK_NULL_HANDLE; g->dens_mem[slot] = VK_NULL_HANDLE;
-    g->dens_n[slot] = 0; g->dens_rev[slot] = 0;
+    if (g->rc_mem) {
+        vkDestroyBuffer(dev, g->rc_buf, nullptr);
+        vkFreeMemory(dev, g->rc_mem, nullptr);
+        g->rc_buf = VK_NULL_HANDLE; g->rc_mem = VK_NULL_HANDLE;
+    }
+    for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f)
+        if (g->rc_stage_mem[f]) {
+            if (g->rc_stage_map[f]) vkUnmapMemory(dev, g->rc_stage_mem[f]);
+            vkDestroyBuffer(dev, g->rc_stage[f], nullptr);
+            vkFreeMemory(dev, g->rc_stage_mem[f], nullptr);
+            g->rc_stage[f] = VK_NULL_HANDLE; g->rc_stage_mem[f] = VK_NULL_HANDLE;
+            g->rc_stage_map[f] = nullptr;
+        }
+    g->rc_n = 0; g->rc_rev = 0; g->rc_stage_cap = 0;
 }
 
-static inline bool pg_create_density(PreviewGpu* restrict g, RendererContext* restrict ctx,
-                                     uint32_t n, int slot) {
+/** @brief (Re)write every smoke descriptor set: binding 0 UBO (per slot),
+ *         binding 1 the current cell SSBO (GPU sim buf[3] when smoke_src==1,
+ *         else the CPU mirror rc_buf), bindings 2/3 mesh depth + SN stencil.
+ *         The caller must have waited on the in-flight fences before calling
+ *         this with a NEW buffer handle (sets bound in executing frames must
+ *         not be rewritten underneath them). */
+static inline void pg_write_smoke_sets(PreviewGpu* restrict g, RendererContext* restrict ctx) {
     VkDevice dev = ctx->device;
-    pg_destroy_density(g, ctx, slot);
-    VkImageCreateInfo ii = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_3D,
-        .format = VK_FORMAT_R8_UNORM,
-        .extent = { n, n, n },
-        .mipLevels = 1, .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    };
-    if (vkCreateImage(dev, &ii, nullptr, &g->dens_img[slot]) != VK_SUCCESS) return false;
-    VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(dev, g->dens_img[slot], &mr);
-    VkMemoryAllocateInfo ai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = mr.size,
-        .memoryTypeIndex = vk_find_memory_type(ctx->physical_device, mr.memoryTypeBits,
-                                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-    };
-    if (ai.memoryTypeIndex == UINT32_MAX) return false;
-    if (vkAllocateMemory(dev, &ai, nullptr, &g->dens_mem[slot]) != VK_SUCCESS) return false;
-    vkBindImageMemory(dev, g->dens_img[slot], g->dens_mem[slot], 0);
-    VkImageViewCreateInfo vi = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = g->dens_img[slot], .viewType = VK_IMAGE_VIEW_TYPE_3D,
-        .format = VK_FORMAT_R8_UNORM,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-    };
-    if (vkCreateImageView(dev, &vi, nullptr, &g->dens_view[slot]) != VK_SUCCESS) return false;
-    g->dens_n[slot] = n;
-    g->dens_layout[slot] = VK_IMAGE_LAYOUT_UNDEFINED;
-    /* (re)write this slot's smoke descriptor sets: UBO + density + mesh depth + SN */
+    VkBuffer cellbuf = (g->smoke_src == 1 && g->ns.buf[3]) ? g->ns.buf[3] : g->rc_buf;
+    if (!cellbuf) return;
+    g->smoke_cell_buf = cellbuf;
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
-        VkDescriptorBufferInfo bi = { g->smoke_ubo_buf[i][slot], 0, sizeof(SmokeUBO) };
-        VkDescriptorImageInfo di = { g->dens_sampler, g->dens_view[slot],
-                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkDescriptorBufferInfo bi = { g->smoke_ubo_buf[i], 0, sizeof(SmokeUBO) };
+        VkDescriptorBufferInfo ci = { cellbuf, 0, VK_WHOLE_SIZE };
         VkDescriptorImageInfo xi = { g->depth_sampler, g->depth_view,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkDescriptorImageInfo si = { g->sn_sampler, ctx->layers[R_LAYER_SN].view,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         VkWriteDescriptorSet ws[4] = {
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i][slot],
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i],
               .dstBinding = 0, .descriptorCount = 1,
               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i][slot],
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i],
               .dstBinding = 1, .descriptorCount = 1,
-              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &di },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i][slot],
+              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ci },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i],
               .dstBinding = 2, .descriptorCount = 1,
               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &xi },
-            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i][slot],
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->smoke_sets[i],
               .dstBinding = 3, .descriptorCount = 1,
               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si },
         };
         vkUpdateDescriptorSets(dev, 4, ws, 0, nullptr);
     }
+}
+
+/** @brief Create the CPU-mirror cell buffer at grid n (device-local vec2
+ *         array, n^3*8 bytes) + per-slot staging. Called with both in-flight
+ *         fences waited on (grid changes are rare — a stall there is fine). */
+static inline bool pg_create_cells(PreviewGpu* restrict g, RendererContext* restrict ctx,
+                                   uint32_t n) {
+    VkDevice dev = ctx->device;
+    pg_destroy_cells(g, ctx);
+    const VkDeviceSize need = (VkDeviceSize)n * n * n * 8;
+    /* device-local SSBO (the smoke pass only reads it) */
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = need,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+    if (vkCreateBuffer(dev, &bi, nullptr, &g->rc_buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(dev, g->rc_buf, &mr);
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = vk_find_memory_type(ctx->physical_device, mr.memoryTypeBits,
+                                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+    if (ai.memoryTypeIndex == UINT32_MAX) return false;
+    if (vkAllocateMemory(dev, &ai, nullptr, &g->rc_mem) != VK_SUCCESS) return false;
+    vkBindBufferMemory(dev, g->rc_buf, g->rc_mem, 0);
+    /* host-visible per-slot staging */
+    for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i)
+        if (!pg_buffer(ctx, need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       &g->rc_stage[i], &g->rc_stage_mem[i], &g->rc_stage_map[i])) return false;
+    g->rc_stage_cap = need;
+    g->rc_n = n;
+    g->rc_rev = 0;
     return true;
 }
 
-/** @brief Upload the smoke density tile into the 3D texture, RECORDED INTO
- *         THE FRAME'S OWN COMMAND BUFFER (no one-time submit): with 2 frames in
- *         flight a separately submitted copy can race the previous frame's
- *         smoke-pass read of the same image. The staging buffer is per frame
- *         slot (frame f's slot is only reused after its fence was waited on in
- *         renderer_begin_frame), so the memcpy is safe too. Density is float;
- *         the texture is R8, so scale 0..1 -> 0..255 and clamp. */
-static inline void pg_upload_density(PreviewGpu* restrict g, RendererContext* restrict ctx,
-                                     const SmokeTile* restrict s, uint32_t f, int slot) {
-    if (!g->dens_img[slot] || s->n != g->dens_n[slot]) return;
-    if (s->rev == g->dens_rev[slot]) return;
-    g->dens_rev[slot] = s->rev;
+/** @brief Upload the CPU smoke tile (density, temp) into rc_buf, RECORDED
+ *         INTO THE FRAME'S OWN COMMAND BUFFER (no one-time submit — with 2
+ *         frames in flight a separate submission can race the other slot's
+ *         smoke-pass read of rc_buf). Per-slot staging is safe for the same
+ *         reason (slot f was fenced in renderer_begin_frame). The
+ *         TRANSFER_WRITE -> FRAGMENT_SHADER_READ barrier is recorded right
+ *         after the copy; the smoke draw happens later in the same cmd
+ *         buffer, so the ordering covers it. COST: n^3*8 bytes per step
+ *         (at 64^3: 2 MiB per 30 Hz step — [perf] in docs/perf-v2.md). */
+static inline void pg_upload_cells(PreviewGpu* restrict g, RendererContext* restrict ctx,
+                                   const SmokeTile* restrict s, uint32_t f) {
+    if (!g->rc_buf || s->n != g->rc_n) return;
+    if (s->rev == g->rc_rev) return;
+    g->rc_rev = s->rev;
     VkCommandBuffer cmd = ctx->command_buffers[f];
-    /* the OTHER frame-in-flight slot may still be executing last frame's smoke
-     * pass, which samples dens_img — wait for its fence before transitioning
-     * the image layout (renderer_begin_frame only waited on slot f) */
-    vkWaitForFences(ctx->device, 1,
-                    &ctx->in_flight_fences[(f + 1) % VK_MAX_FRAMES_IN_FLIGHT],
-                    VK_TRUE, UINT64_MAX);
     const size_t n3 = (size_t)s->n * s->n * s->n;
-    uint8_t* dst = (uint8_t*)g->dens_stage_map[f][slot];
+    float* dst = (float*)g->rc_stage_map[f];
     for (size_t i = 0; i < n3; ++i) {
-        float d = s->density[i];
-        dst[i] = (uint8_t)(d <= 0.0f ? 0 : d >= 1.0f ? 255 : (int)(d * 255.0f + 0.5f));
+        dst[i * 2 + 0] = s->density[i];
+        dst[i * 2 + 1] = s->temp[i];
     }
-    VkImageMemoryBarrier bar = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = g->dens_layout[slot] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                         ? VK_ACCESS_SHADER_READ_BIT : 0,
-        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .oldLayout = g->dens_layout[slot],
-        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = g->dens_img[slot],
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-    };
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &bar);
-    VkBufferImageCopy region = {
-        .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0,
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageOffset = { 0, 0, 0 },
-        .imageExtent = { s->n, s->n, s->n },
-    };
-    vkCmdCopyBufferToImage(cmd, g->dens_stage[f][slot], g->dens_img[slot],
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                         0, 1, &(VkMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                             .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                             .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT },
+                         0, nullptr, 0, nullptr);
+    VkBufferCopy rg = { 0, 0, n3 * 8 };
+    vkCmdCopyBuffer(cmd, g->rc_stage[f], g->rc_buf, 1, &rg);
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &bar);
-    g->dens_layout[slot] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                         0, 1, &(VkMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT },
+                         0, nullptr, 0, nullptr);
 }
 /* --- init / resize / destroy ------------------------------------------------------ */
 
@@ -1080,8 +1073,14 @@ static inline bool preview_gpu_init(PreviewGpu* g, RendererContext* ctx, uint32_
     if (!pg_create_pipelines(g, ctx)) return false;
     pg_write_overlay(g, ctx);
     g->ok = true;
+    /* v2 NS compute sim shares this device (pipeline + buffers are created
+     * lazily on the first sim step — nsgpu_alloc needs the tile/masks) */
+    g->ns_ready = nsgpu_init_shared(&g->ns, ctx);
+    if (!g->ns_ready)
+        WOOL_LOG("[wool] NS compute sim unavailable on this device — CPU fallback\n");
     WOOL_LOG("[wool] preview GPU path ready: offscreen %ux%u MSAA x%u, shadow %u^2, "
-             "spark+smoke effect passes\n", w, h, (unsigned)ctx->msaa_samples, g->shadow_size);
+             "spark+smoke effect passes, ns compute %s\n", w, h, (unsigned)ctx->msaa_samples,
+             g->shadow_size, g->ns_ready ? "on" : "off");
     return true;
 }
 
@@ -1094,8 +1093,7 @@ static inline void preview_gpu_resize(PreviewGpu* g, RendererContext* ctx, uint3
         g->ok = false;
     }
     /* the smoke sets bind the depth view — rewrite them after the targets moved */
-    for (int k = 0; k < WOOL_MAX_FX; ++k)
-        if (g->ok && g->dens_img[k]) pg_create_density(g, ctx, g->dens_n[k], k);
+    if (g->ok && g->smoke_cell_buf) pg_write_smoke_sets(g, ctx);
 }
 
 static inline void preview_gpu_destroy(PreviewGpu* g, RendererContext* ctx) {
@@ -1103,8 +1101,9 @@ static inline void preview_gpu_destroy(PreviewGpu* g, RendererContext* ctx) {
     vkDeviceWaitIdle(ctx->device);
     VkDevice dev = ctx->device;
     for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f) {
-        for (int k = 0; k < WOOL_MAX_FX + 2; ++k) {
-            PGMeshBuf* b = k == 0 ? &g->world : k == 1 ? &g->spark_buf : &g->blast[k - 2];
+        PGMeshBuf* bufs[3] = { &g->world, &g->blast, &g->spark_buf };
+        for (int k = 0; k < 3; ++k) {
+            PGMeshBuf* b = bufs[k];
             if (b->map[f]) vkUnmapMemory(dev, b->mem[f]);
             vkDestroyBuffer(dev, b->buf[f], nullptr);
             vkFreeMemory(dev, b->mem[f], nullptr);
@@ -1112,26 +1111,21 @@ static inline void preview_gpu_destroy(PreviewGpu* g, RendererContext* ctx) {
         if (g->ubo_map[f]) vkUnmapMemory(dev, g->ubo_mem[f]);
         vkDestroyBuffer(dev, g->ubo_buf[f], nullptr);
         vkFreeMemory(dev, g->ubo_mem[f], nullptr);
-        for (int k = 0; k < WOOL_MAX_FX; ++k) {
-            if (g->spark_ubo_map[f][k]) vkUnmapMemory(dev, g->spark_ubo_mem[f][k]);
-            vkDestroyBuffer(dev, g->spark_ubo_buf[f][k], nullptr);
-            vkFreeMemory(dev, g->spark_ubo_mem[f][k], nullptr);
-            if (g->smoke_ubo_map[f][k]) vkUnmapMemory(dev, g->smoke_ubo_mem[f][k]);
-            vkDestroyBuffer(dev, g->smoke_ubo_buf[f][k], nullptr);
-            vkFreeMemory(dev, g->smoke_ubo_mem[f][k], nullptr);
-            if (g->dens_stage_map[f][k]) vkUnmapMemory(dev, g->dens_stage_mem[f][k]);
-            vkDestroyBuffer(dev, g->dens_stage[f][k], nullptr);
-            vkFreeMemory(dev, g->dens_stage_mem[f][k], nullptr);
-        }
+        if (g->spark_ubo_map[f]) vkUnmapMemory(dev, g->spark_ubo_mem[f]);
+        vkDestroyBuffer(dev, g->spark_ubo_buf[f], nullptr);
+        vkFreeMemory(dev, g->spark_ubo_mem[f], nullptr);
+        if (g->smoke_ubo_map[f]) vkUnmapMemory(dev, g->smoke_ubo_mem[f]);
+        vkDestroyBuffer(dev, g->smoke_ubo_buf[f], nullptr);
+        vkFreeMemory(dev, g->smoke_ubo_mem[f], nullptr);
     }
     if (g->quad_map) vkUnmapMemory(dev, g->quad_mem);
     vkDestroyBuffer(dev, g->quad_buf, nullptr);
     vkFreeMemory(dev, g->quad_mem, nullptr);
-    for (int k = 0; k < WOOL_MAX_FX; ++k) pg_destroy_density(g, ctx, k);
+    pg_destroy_cells(g, ctx);
+    nsgpu_destroy(&g->ns);
     vkDestroySampler(dev, g->resolve_sampler, nullptr);
     vkDestroySampler(dev, g->sn_sampler, nullptr);
     vkDestroySampler(dev, g->depth_sampler, nullptr);
-    vkDestroySampler(dev, g->dens_sampler, nullptr);
     vkDestroySampler(dev, g->shadow_sampler, nullptr);
     vkDestroyImageView(dev, g->shadow_view, nullptr);
     vkDestroyImage(dev, g->shadow_img, nullptr);
@@ -1173,14 +1167,38 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
                                      const WoolCam* cam, const WoolLight* light,
                                      const WoolPointLight* points, uint32_t npoints,
                                      const WoolMaterial mats[WOOL_MAT_MAX],
-                                     const WMesh* world,
-                                     const Effect* fx, const FxInst* inst, uint32_t ninst,
+                                     const WMesh* world, const WMesh* blast, bool blast_on,
+                                     const Effect* fx, const EffectPlay* play,
+                                     const WSpark* sparks, const SmokeTile* smoke,
                                      uint32_t vp_node) {
     (void)vp_node;
     if (!g->ok) return;
     const uint32_t f = ctx->current_frame;
     VkCommandBuffer cmd = ctx->command_buffers[f];
     g->time += 1.0 / 60.0;
+    /* --- v2 NS sim: record the fixed-step dispatches queued since the last
+     *     frame (the app's 30 Hz accumulator runs BEFORE renderer_begin_frame,
+     *     so preview_gpu_sim_step only stashes NsParams; the cmd buffer is
+     *     recording now, so the compute passes go here, before the render
+     *     passes of this same command buffer) --- */
+    if (g->ns_ready && g->ns_alloc && (g->ns_pending_n > 0 || g->ns_reset_pending)) {
+#if defined(WOOL_PERF)
+        const double nr0 = ns_now_ms();
+#endif
+        if (g->ns_reset_pending) {
+            nsgpu_record_reset(&g->ns, cmd, &g->ns_reset_params);
+            g->ns_reset_pending = false;
+        }
+        for (int si = 0; si < g->ns_pending_n; ++si)
+            nsgpu_record_step(&g->ns, cmd, &g->ns_pending[si]);
+        g->ns_pending_n = 0;
+#if defined(WOOL_PERF)
+        g->ns_record_ms = ns_now_ms() - nr0;
+        WOOL_PERF_LOG("[perf] smoke_gpu_record %.3f ms (host dispatch recording)", g->ns_record_ms);
+#endif
+    } else {
+        g->ns_pending_n = 0;
+    }
     /* WOOL_DUMP_MESH=<path>: on frame 4, read back the resolved mesh image and
      * write it as a PPM — splits "mesh pass rendered nothing" from "the overlay
      * composite dropped it". */
@@ -1273,51 +1291,30 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
 
     /* --- uploads (revision-gated) --- */
     pg_upload(ctx, &g->world, world, f);
-    for (uint32_t i = 0; i < ninst; ++i) {
-        const FxInst* in = &inst[i];
-        if (!in->view.active) continue;
-        if (effect_blast_radius_at(fx, &in->view) > 0.0f && !in->blast_mesh.empty)
-            pg_upload(ctx, &g->blast[i], &in->blast_mesh, f);
-    }
+    if (blast_on) pg_upload(ctx, &g->blast, blast, f);
 
-    /* sparks: upload each playing instance's spawn set (appended into the shared
-     * spark buffer; drawn per instance with a firstInstance offset) */
-    uint32_t spark_total = 0;
-    for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-        g->spark_count[i] = 0;
-        g->spark_base[i] = spark_total;
-        const FxInst* in = &inst[i];
-        if (in->view.active && fx->sparks.enabled && in->sparks && fx->sparks.count > 0) {
-            spark_total += fx->sparks.count;
-            g->spark_count[i] = fx->sparks.count;
-        }
-    }
-    if (spark_total > 0) {
-        const VkDeviceSize need = (VkDeviceSize)spark_total * sizeof(WSpark);
+    /* sparks: upload the spawn set while the effect plays (tiny; the records
+     * are fixed per trigger, so this memcpy is a few KB at most) */
+    g->spark_count = 0;
+    if (play->active && fx->sparks.enabled && sparks && fx->sparks.count > 0) {
+        const uint32_t n = fx->sparks.count;
+        const VkDeviceSize need = (VkDeviceSize)n * sizeof(WSpark);
         if (g->spark_buf.cap < need) pg_mesh_grow(ctx, &g->spark_buf, need);
         if (g->spark_buf.cap >= need) {
             /* size is authored in world units; the billboard expands in pixels,
              * so scale to pixels here (camRight/camUp are world-per-pixel) */
             const float px_scale = 24.0f;
-            for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-                const FxInst* in = &inst[i];
-                if (!g->spark_count[i]) continue;
-                WSpark* dst = (WSpark*)g->spark_buf.map[f] + g->spark_base[i];
-                for (uint32_t k = 0; k < g->spark_count[i]; ++k) {
-                    dst[k] = in->sparks[k];
-                    dst[k].size = in->sparks[k].size * px_scale;
-                }
+            WSpark* dst = (WSpark*)g->spark_buf.map[f];
+            for (uint32_t i = 0; i < n; ++i) {
+                dst[i] = sparks[i];
+                dst[i].size = sparks[i].size * px_scale;
             }
             g->spark_buf.rev[f] = 1;
+            g->spark_count = n;
         }
-    }
-    /* per-instance spark UBO (age, lifetime, gravity) */
-    for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-        const FxInst* in = &inst[i];
-        if (!g->spark_count[i]) continue;
-        SparkUBO* sku = (SparkUBO*)g->spark_ubo_map[f][i];
+        SparkUBO* sku = (SparkUBO*)g->spark_ubo_map[f];
         wool_cam_vp(cam, sku->vp);
-        sku->time[0] = in->view.t;
+        sku->time[0] = play->t;
         sku->time[1] = fx->sparks.lifetime;
         sku->time[2] = fx->sparks.gravity;
         sku->time[3] = 0.0f;
@@ -1332,46 +1329,70 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
         sku->camUp[2] = cam->vz / v2; sku->camUp[3] = 0.0f;
     }
 
-    /* smoke per instance: (re)create the density texture at the authored grid
-     * size, upload when the tile revision moved, fill the smoke UBO.
-     * smoke renders while the tile is alive — NOT gated on view.active, so the
-     * post-lifetime fade-out still draws (the envelope alpha fades it to 0) */
-    for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-        const FxInst* in = &inst[i];
-        g->smoke_on[i] = false;
-        const SmokeTile* smoke = &in->smoke;
-        if (in->smoke_inited && fx->smoke.enabled && in->smoke_alive && in->smoke_alpha > 0.0f) {
-            if ((smoke->n != g->dens_n[i] || !g->dens_img[i]) && !pg_create_density(g, ctx, smoke->n, (int)i)) {
-                /* creation failed — skip smoke this run */
-            } else if (g->dens_img[i]) {
-                pg_upload_density(g, ctx, smoke, f, (int)i);
-                g->smoke_on[i] = true;
-                SmokeUBO* mu = (SmokeUBO*)g->smoke_ubo_map[f][i];
-                mu->camU[0] = cam->ux; mu->camU[1] = cam->uy; mu->camU[2] = cam->uz; mu->camU[3] = cam->ox;
-                mu->camV[0] = cam->vx; mu->camV[1] = cam->vy; mu->camV[2] = cam->vz; mu->camV[3] = cam->oy;
-                mu->camW[0] = cam->wx; mu->camW[1] = cam->wy; mu->camW[2] = cam->wz; mu->camW[3] = cam->zr;
-                mu->boxMin[0] = smoke->bmin[0]; mu->boxMin[1] = smoke->bmin[1];
-                mu->boxMin[2] = smoke->bmin[2]; mu->boxMin[3] = 3.0f;   /* sigma (extinction) */
-                mu->boxMax[0] = smoke->bmax[0]; mu->boxMax[1] = smoke->bmax[1];
-                mu->boxMax[2] = smoke->bmax[2]; mu->boxMax[3] = (float)fx->smoke.steps;
-                mu->tint[0] = fx->smoke.r; mu->tint[1] = fx->smoke.g;
-                mu->tint[2] = fx->smoke.b;
-                mu->tint[3] = in->smoke_alpha;   /* envelope alpha */
+    /* smoke: pick the cell-SSBO source — the GPU sim's buffer when the NS
+     * solver ran on compute this session (zero per-frame upload), else the
+     * CPU tile mirrored into rc_buf (upload when the tile revision moved) —
+     * then fill the smoke UBO */
+    g->smoke_on = false;
+    /* smoke renders while the caller says the tile is alive — NOT gated on
+     * play->active, so the post-lifetime fade-out still draws (the envelope
+     * alpha in tint.w fades it to 0) */
+    if (smoke && fx->smoke.enabled) {
+        const bool gpu_sim = fx->smoke.solver == WOOL_SOLVER_NS && g->ns_ready &&
+                             g->ns_alloc && g->ns_sim_used && g->ns.n == smoke->n;
+        const int want_src = gpu_sim ? 1 : 2;
+        if (want_src != g->smoke_src) {
+            /* the bound cell buffer changes — the old one may still be read
+             * by the other in-flight frame, so wait for both fences before
+             * rewriting the descriptor sets (rare: solver/grid switch) */
+            vkWaitForFences(ctx->device, VK_MAX_FRAMES_IN_FLIGHT, ctx->in_flight_fences,
+                            VK_TRUE, UINT64_MAX);
+            g->smoke_src = want_src;
+            if (want_src == 2 && (smoke->n != g->rc_n || !g->rc_buf)) {
+                if (!pg_create_cells(g, ctx, smoke->n)) { g->smoke_src = 0; }
+            }
+            if (g->smoke_src != 0) pg_write_smoke_sets(g, ctx);
+        } else if (want_src == 2 && (smoke->n != g->rc_n || !g->rc_buf)) {
+            vkWaitForFences(ctx->device, VK_MAX_FRAMES_IN_FLIGHT, ctx->in_flight_fences,
+                            VK_TRUE, UINT64_MAX);
+            if (pg_create_cells(g, ctx, smoke->n)) pg_write_smoke_sets(g, ctx);
+            else g->smoke_src = 0;
+        }
+        if (g->smoke_src == 2) pg_upload_cells(g, ctx, smoke, f);
+        if (g->smoke_src != 0 && g->smoke_cell_buf) {
+            g->smoke_on = true;
+            SmokeUBO* mu = (SmokeUBO*)g->smoke_ubo_map[f];
+            mu->camU[0] = cam->ux; mu->camU[1] = cam->uy; mu->camU[2] = cam->uz; mu->camU[3] = cam->ox;
+            mu->camV[0] = cam->vx; mu->camV[1] = cam->vy; mu->camV[2] = cam->vz; mu->camV[3] = cam->oy;
+            mu->camW[0] = cam->wx; mu->camW[1] = cam->wy; mu->camW[2] = cam->wz; mu->camW[3] = cam->zr;
+            mu->boxMin[0] = smoke->bmin[0]; mu->boxMin[1] = smoke->bmin[1];
+            mu->boxMin[2] = smoke->bmin[2]; mu->boxMin[3] = 3.0f;   /* sigma (extinction) */
+            mu->boxMax[0] = smoke->bmax[0]; mu->boxMax[1] = smoke->bmax[1];
+            mu->boxMax[2] = smoke->bmax[2]; mu->boxMax[3] = (float)fx->smoke.steps;
+            mu->tint[0] = fx->smoke.r; mu->tint[1] = fx->smoke.g;
+            mu->tint[2] = fx->smoke.b;
+            mu->tint[3] = effect_smoke_alpha_at(fx, play);   /* envelope alpha */
+            /* v2 hot tint: lerped cool->hot by the sampled temperature in
+             * smoke.frag when has_hot (w) is set */
+            mu->tint2[0] = fx->smoke.hot[0]; mu->tint2[1] = fx->smoke.hot[1];
+            mu->tint2[2] = fx->smoke.hot[2];
+            mu->tint2[3] = fx->smoke.has_hot ? 1.0f : 0.0f;
+            mu->grid[0] = (float)smoke->n; mu->grid[1] = 0.0f;
+            mu->grid[2] = 0.0f; mu->grid[3] = 0.0f;
 
-                mu->params[0] = light->ambient; mu->params[1] = light->intensity;
-                mu->params[2] = (float)g->w; mu->params[3] = (float)g->h;
-                mu->sun[0] = light->dx; mu->sun[1] = light->dy; mu->sun[2] = light->dz;
-                mu->sun[3] = light->intensity;
-                for (int pi = 0; pi < WOOL_MAX_POINT_LIGHTS; ++pi) {
-                    if (pi < (int)npoints) {
-                        mu->points[pi][0] = points[pi].x; mu->points[pi][1] = points[pi].y;
-                        mu->points[pi][2] = points[pi].z; mu->points[pi][3] = points[pi].intensity;
-                        mu->pcols[pi][0] = points[pi].r; mu->pcols[pi][1] = points[pi].g;
-                        mu->pcols[pi][2] = points[pi].b; mu->pcols[pi][3] = points[pi].radius;
-                    } else {
-                        memset(mu->points[pi], 0, sizeof mu->points[pi]);
-                        memset(mu->pcols[pi], 0, sizeof mu->pcols[pi]);
-                    }
+            mu->params[0] = light->ambient; mu->params[1] = light->intensity;
+            mu->params[2] = (float)g->w; mu->params[3] = (float)g->h;
+            mu->sun[0] = light->dx; mu->sun[1] = light->dy; mu->sun[2] = light->dz;
+            mu->sun[3] = light->intensity;
+            for (int i = 0; i < WOOL_MAX_POINT_LIGHTS; ++i) {
+                if (i < (int)npoints) {
+                    mu->points[i][0] = points[i].x; mu->points[i][1] = points[i].y;
+                    mu->points[i][2] = points[i].z; mu->points[i][3] = points[i].intensity;
+                    mu->pcols[i][0] = points[i].r; mu->pcols[i][1] = points[i].g;
+                    mu->pcols[i][2] = points[i].b; mu->pcols[i][3] = points[i].radius;
+                } else {
+                    memset(mu->points[i], 0, sizeof mu->points[i]);
+                    memset(mu->pcols[i], 0, sizeof mu->pcols[i]);
                 }
             }
         }
@@ -1398,13 +1419,9 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             vkCmdBindVertexBuffers(cmd, 0, 1, &g->world.buf[f], &off);
             vkCmdDraw(cmd, world->vert_count, 1, 0, 0);
         }
-        for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-            const FxInst* in = &inst[i];
-            if (!in->view.active) continue;
-            if (effect_blast_radius_at(fx, &in->view) > 0.0f && in->blast_mesh.vert_count && g->blast[i].cap) {
-                vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast[i].buf[f], &off);
-                vkCmdDraw(cmd, in->blast_mesh.vert_count, 1, 0, 0);
-            }
+        if (blast_on && blast->vert_count && g->blast.cap) {
+            vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast.buf[f], &off);
+            vkCmdDraw(cmd, blast->vert_count, 1, 0, 0);
         }
     }
     vkCmdEndRenderPass(cmd);
@@ -1438,39 +1455,23 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             vkCmdBindVertexBuffers(cmd, 0, 1, &g->world.buf[f], &off);
             vkCmdDraw(cmd, world->vert_count, 1, 0, 0);
         }
+        if (blast_on && blast->vert_count && g->blast.cap) {
+            vkCmdPushConstants(cmd, g->mesh_layout,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof pc0, pc0);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast.buf[f], &off);
+            vkCmdDraw(cmd, blast->vert_count, 1, 0, 0);
+        }
     }
-    /* sparks (emissive billboards, depth-tested, no depth write) — one instanced
-     * draw per playing instance, BEFORE the blast so the fireball stays on top */
-    if (g->spark_buf.cap) {
+    /* sparks on top (emissive billboards, depth-tested, no depth write) */
+    if (g->spark_count > 0 && g->spark_buf.cap) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_layout,
+                                0, 1, &g->spark_sets[f], 0, nullptr);
         const VkDeviceSize offs[2] = { 0, 0 };
         VkBuffer bufs[2] = { g->spark_buf.buf[f], g->quad_buf };
         vkCmdBindVertexBuffers(cmd, 0, 2, bufs, offs);
-        for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-            if (!g->spark_count[i]) continue;
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_layout,
-                                    0, 1, &g->spark_sets[f][i], 0, nullptr);
-            vkCmdDraw(cmd, 6, g->spark_count[i], 0, g->spark_base[i]);
-        }
-    }
-    /* blast LAST in the mesh pass: the fireball renders over the sparks */
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->mesh_pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->mesh_layout,
-                            0, 1, &g->sets[f], 0, nullptr);
-    {
-        for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-            const FxInst* in = &inst[i];
-            if (!in->view.active) continue;
-            if (effect_blast_radius_at(fx, &in->view) > 0.0f && in->blast_mesh.vert_count && g->blast[i].cap) {
-                const float pc0[4] = { 0, 0, 0, 0 };
-                vkCmdPushConstants(cmd, g->mesh_layout,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof pc0, pc0);
-                const VkDeviceSize off = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast[i].buf[f], &off);
-                vkCmdDraw(cmd, in->blast_mesh.vert_count, 1, 0, 0);
-            }
-        }
+        vkCmdDraw(cmd, 6, g->spark_count, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
 
@@ -1518,15 +1519,78 @@ static inline void preview_gpu_draw(PreviewGpu* g, RendererContext* ctx, uint32_
     vkCmdBindVertexBuffers(cmd, 0, 1, &ctx->quad_vbo, &off);
     vkCmdDraw(cmd, 6, 1, 0, 0);
 
-    /* one fullscreen smoke raymarch per live instance, composited in order */
-    for (int i = 0; i < WOOL_MAX_FX; ++i) {
-        if (!g->smoke_on[i] || !g->dens_img[i]) continue;
+    if (g->smoke_on && g->smoke_src != 0 && g->smoke_cell_buf) {
+        if (g->smoke_src == 1) {
+            /* the NS sim dispatches were recorded into this same command
+             * buffer in preview_gpu_frame — make their SSBO writes visible
+             * to the fragment-stage raymarch before drawing */
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                                 1, &(VkMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                     .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                     .dstAccessMask = VK_ACCESS_SHADER_READ_BIT },
+                                 0, nullptr, 0, nullptr);
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->smoke_pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->smoke_layout,
-                                0, 1, &g->smoke_sets[ctx->current_frame][i], 0, nullptr);
+                                0, 1, &g->smoke_sets[ctx->current_frame], 0, nullptr);
         vkCmdPushConstants(cmd, g->smoke_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
         vkCmdDraw(cmd, 3, 1, 0, 0);   /* fullscreen triangle, no vertex buffer */
     }
+}
+
+/* --- v2 NS compute sim ------------------------------------------------------------
+ * The app's fixed-step accumulator calls preview_gpu_sim_step BEFORE
+ * renderer_begin_frame (the frame cmd buffer is not recording yet), so the
+ * step is DEFERRED: the NsParams are stashed in ns_pending[] and the dispatches
+ * are recorded at the top of preview_gpu_frame. Alloc/mask-upload (one-shot
+ * submits + queue idle) happen here — outside frame recording, safe.
+ * Returns false when the GPU path is unavailable (no device support, alloc
+ * failure) — the caller then runs the identical step on the CPU tile. */
+static inline bool preview_gpu_sim_step(PreviewGpu* restrict g, RendererContext* restrict ctx,
+                                        SmokeTile* restrict s, const NsParams* restrict p,
+                                        const NoiseVol* restrict nv) {
+    if (!g->ns_ready) return false;
+    if (!g->ns_alloc || g->ns.n != s->n || s->solids_rev != g->ns_solids_rev) {
+        /* (re)alloc for this grid / rebuild after a scene change (masks are
+         * re-uploaded inside nsgpu_alloc). One-shot submits here are safe:
+         * called before renderer_begin_frame — but the PREVIOUS frames may
+         * still be executing the smoke pass reading ns.buf[3], so wait for
+         * all in-flight fences before destroying/recreating the buffers. */
+        vkWaitForFences(ctx->device, VK_MAX_FRAMES_IN_FLIGHT, ctx->in_flight_fences,
+                        VK_TRUE, UINT64_MAX);
+        if (!nsgpu_alloc(&g->ns, s->n, s, nv, g->ns_alloc && g->ns.n == s->n)) {
+            WOOL_ERR("[wool] nsgpu_alloc(%u) failed — NS sim falls back to CPU\n", s->n);
+            return false;
+        }
+        g->ns_alloc = true;
+        g->ns_n = s->n;
+        g->ns_solids_rev = s->solids_rev;
+        g->ns_reset_pending = true;
+        g->ns_reset_params = *p;
+        g->ns_sim_used = true;
+        g->smoke_src = 0;   /* force re-bind of the smoke cell SSBO next frame */
+    }
+    if (g->ns_pending_n < 4) g->ns_pending[g->ns_pending_n++] = *p;
+    g->ns_sim_used = true;
+    return true;
+}
+/** @brief Reset queued from wool_trigger (tile reset + mask rebuild): the CPU
+ *         tile was already reset by the caller; mirror it on the GPU. */
+static inline void preview_gpu_sim_reset(PreviewGpu* restrict g, const SmokeTile* restrict s,
+                                         const NsParams* restrict p) {
+    if (!g->ns_ready || !g->ns_alloc || g->ns.n != s->n) return;
+    g->ns_reset_pending = true;
+    g->ns_reset_params = *p;
+    g->ns_sim_used = true;
+}
+/* mass/alive read the GPU stats buffer (host-visible) — one frame of lag is
+ * fine for the fade-out threshold */
+static inline bool preview_gpu_sim_alive(const PreviewGpu* restrict g) {
+    return g->ns_sim_used && nsgpu_mass((NsGpu*)&g->ns) > 1.0;
+}
+static inline double preview_gpu_sim_mass(const PreviewGpu* restrict g) {
+    return g->ns_sim_used ? nsgpu_mass((NsGpu*)&g->ns) : 0.0;
 }
 
 #endif /* WOOL_RENDERER_VULKAN */

@@ -282,7 +282,7 @@ static void test_smoke(void) {
         const double m0 = smoke_mass(&s);
         double m1 = m0;
         double wall_max = 0.0;
-        for (int k = 0; k < 40; ++k) {
+        for (int k = 0; k < 100; ++k) {
             smoke_step(&s, &fx, 1.0f / 60.0f, nullptr);
             m1 = smoke_mass(&s);
             const uint32_t nn = s.n;
@@ -304,6 +304,341 @@ static void test_smoke(void) {
         smoke_free(&s);
     }
     noisevol_free(&nv);
+}
+
+/* --- v2 Navier–Stokes solver --------------------------------------------------------- */
+
+static void test_ns(void) {
+    printf("[ns] projection residual, solids invariants, conservation, determinism\n");
+    const uint32_t n = 48;
+    float bmin[3] = { -10, -10, 0 }, bmax[3] = { 10, 10, 20 };
+    NoiseVol nv;
+    noisevol_generate(&nv, 32, 4242u);
+    Effect e;
+    effect_defaults(&e);
+    e.smoke.buoyancy = 2.2f;
+    e.smoke.dissipation = 0.0f;
+    e.smoke.solver = WOOL_SOLVER_NS;
+    e.smoke.vorticity = 0.15f;
+    e.smoke.perturb = 0.2f;
+
+    /* helper: a fresh tile + params (tile reset to the ambient gradient) */
+    #define NS_SETUP() do { \
+        smoke_init(&s, n, bmin, bmax, 1u); \
+        ns_make_params(&p, &s, &e.smoke, org, 0.0f, 1.0f / 30.0f, 0.0f); \
+        p.emit_on = 0; \
+        ns_reset(&s, &p); \
+    } while (0)
+
+    /* (a) projection: steady emission (the real regime — the emission curve
+     * keeps injecting while the pressure buffer is warm-started across steps),
+     * 12 steps; report the worst post-projection residual over steps 6..11 for
+     * several iteration counts and pin < 1e-3 at the DEFAULT count. */
+    {
+        const uint32_t iters_list[] = { 20, 30, 40, 60, 80 };
+        float worst_list[5] = { 0 };
+        for (size_t ii = 0; ii < 5; ++ii) {
+            SmokeTile s; NsParams p;
+            const float org[3] = { 0, 0, 8 };
+            NS_SETUP();
+            p.buoyancy = 0.0f; p.vorticity = 0.0f;
+            p.iterations = iters_list[ii];
+            p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 3.0f; p.emit_speed = 6.0f;
+            float worst = 0.0f;
+            for (int k = 0; k < 12; ++k) {
+                ns_step(&s, &p, &nv);      /* emission stays on: steady injection */
+                const float r = ns_max_divergence(&s);
+                if (k >= 6 && r > worst) worst = r;
+            }
+            worst_list[ii] = worst;
+            printf("    proj iters=%u -> worst residual (steps 6..11) %.3e\n",
+                   iters_list[ii], (double)worst);
+            smoke_free(&s);
+        }
+        /* pin at the DEFAULT iteration count (effect_defaults) */
+        {
+            SmokeTile s; NsParams p;
+            const float org[3] = { 0, 0, 8 };
+            NS_SETUP();
+            p.buoyancy = 0.0f; p.vorticity = 0.0f;
+            p.iterations = e.smoke.iterations;
+            p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 3.0f; p.emit_speed = 6.0f;
+            float worst = 0.0f;
+            for (int k = 0; k < 12; ++k) {
+                ns_step(&s, &p, &nv);
+                const float r = ns_max_divergence(&s);
+                if (k >= 6 && r > worst) worst = r;
+            }
+            CHECK(worst < 1e-3f,
+                  "post-projection divergence residual < 1e-3 at DEFAULT iters=%u (worst %.3e; sweep 20:%.2e 30:%.2e 40:%.2e 60:%.2e 80:%.2e)",
+                  e.smoke.iterations, (double)worst, (double)worst_list[0], (double)worst_list[1],
+                  (double)worst_list[2], (double)worst_list[3], (double)worst_list[4]);
+            smoke_free(&s);
+        }
+    }
+
+    /* (b) determinism: identical inputs -> bitwise identical fields after 20 steps */
+    {
+        SmokeTile s, s2; NsParams p, p2;
+        const float org[3] = { 0, 0, 8 };
+        NS_SETUP();
+        smoke_init(&s2, n, bmin, bmax, 1u);
+        p2 = p;
+        ns_reset(&s2, &p2);
+        p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 3.0f; p.emit_speed = 5.0f;
+        p2.emit_on = 1; p2.emit_rate = 1.0f; p2.emit_radius = 3.0f; p2.emit_speed = 5.0f;
+        for (int k = 0; k < 20; ++k) {
+            ns_step(&s, &p, &nv);
+            ns_step(&s2, &p2, &nv);
+            p.emit_on = 0; p2.emit_on = 0;
+        }
+        const size_t n3 = (size_t)n * n * n;
+        const size_t nu = (size_t)(n + 1) * n * n;
+        CHECK(memcmp(s.density, s2.density, n3 * 4) == 0 &&
+              memcmp(s.temp, s2.temp, n3 * 4) == 0 &&
+              memcmp(s.u, s2.u, nu * 4) == 0 &&
+              memcmp(s.v, s2.v, (size_t)n * (n + 1) * n * 4) == 0 &&
+              memcmp(s.w, s2.w, (size_t)n * n * (n + 1) * 4) == 0,
+              "20 NS steps bitwise identical across runs (density/temp/u/v/w)");
+        smoke_free(&s);
+        smoke_free(&s2);
+    }
+
+    /* (c) solids: build a mask from a world with a solid block + floor, drive
+     * velocity INTO the solid, run steps; then (a) density in solids == 0
+     * bitwise, (b) every solid face velocity == 0 bitwise, (c) ns_boundary
+     * leaves tangential (non-solid) faces bitwise unchanged */
+    {
+        WField f;
+        wf_init(&f, -16, -16, 0, 32, 32, 24);
+        /* floor: z < 6 solid across the field; plus a pillar block */
+        wf_brush_box_occ(&f, 0.0f, 0.0f, 3.0f, 16.0f, 16.0f, 3.0f, 0.0f, 1, WF_UNION);
+        wf_brush_box_occ(&f, 0.0f, 0.0f, 12.0f, 3.0f, 3.0f, 4.0f, 0.0f, 3, WF_UNION);
+        wfield_compute_sdf(&f);
+        SmokeTile s; NsParams p;
+        const float org[3] = { 0, 0, 8 };
+        NS_SETUP();
+        ns_build_solids(&s, &f);
+        /* count solid cells and check the mask sampled the SDF */
+        uint32_t nsd = 0;
+        for (size_t i = 0; i < (size_t)n * n * n; ++i) if (s.solid[i]) ++nsd;
+        CHECK(nsd > 0, "solid mask built from the world SDF (%u solid cells)", nsd);
+        /* drive velocity into the pillar from all sides */
+        for (size_t i = 0; i < (size_t)(n + 1) * n * n; ++i) s.u[i] = 3.0f;
+        for (size_t i = 0; i < (size_t)n * (n + 1) * n; ++i) s.v[i] = -2.0f;
+        for (size_t i = 0; i < (size_t)n * n * (n + 1); ++i) s.w[i] = 4.0f;
+        /* (c) boundary step: solid faces -> 0, others bitwise unchanged */
+        {
+            const size_t nu = (size_t)(n + 1) * n * n, nv2 = (size_t)n * (n + 1) * n, nw = (size_t)n * n * (n + 1);
+            float* cu = (float*)malloc(nu * 4); memcpy(cu, s.u, nu * 4);
+            float* cv = (float*)malloc(nv2 * 4); memcpy(cv, s.v, nv2 * 4);
+            float* cw = (float*)malloc(nw * 4); memcpy(cw, s.w, nw * 4);
+            ns_boundary(&s);
+            bool solid_zero = true, tang_ok = true;
+            for (size_t i = 0; i < nu; ++i) {
+                if (s.fsx[i] && s.u[i] != 0.0f) solid_zero = false;
+                if (!s.fsx[i] && s.u[i] != cu[i]) tang_ok = false;
+            }
+            for (size_t i = 0; i < nv2; ++i) {
+                if (s.fsy[i] && s.v[i] != 0.0f) solid_zero = false;
+                if (!s.fsy[i] && s.v[i] != cv[i]) tang_ok = false;
+            }
+            for (size_t i = 0; i < nw; ++i) {
+                if (s.fsz[i] && s.w[i] != 0.0f) solid_zero = false;
+                if (!s.fsz[i] && s.w[i] != cw[i]) tang_ok = false;
+            }
+            CHECK(solid_zero, "no-through: every solid face velocity is bitwise 0 after ns_boundary");
+            CHECK(tang_ok, "free-slip: tangential (non-solid) faces bitwise unchanged by ns_boundary");
+            free(cu); free(cv); free(cw);
+        }
+        /* inject smoke and run 30 steps with the solid mask active */
+        p.emit_on = 1; p.emit_rate = 1.5f; p.emit_radius = 4.0f; p.emit_speed = 6.0f;
+        p.dissipation = 0.1f;   /* local only — do not leak into e.smoke (test isolation) */
+        for (int k = 0; k < 30; ++k) {
+            ns_step(&s, &p, &nv);
+            p.emit_on = 0;
+        }
+        bool dens_zero = true;
+        for (size_t i = 0; i < (size_t)n * n * n; ++i)
+            if (s.solid[i] && s.density[i] != 0.0f) dens_zero = false;
+        CHECK(dens_zero, "no density in solids after 30 steps (bitwise 0)");
+        bool flux_zero = true;
+        for (size_t i = 0; i < (size_t)(n + 1) * n * n; ++i) if (s.fsx[i] && s.u[i] != 0.0f) flux_zero = false;
+        for (size_t i = 0; i < (size_t)n * (n + 1) * n; ++i) if (s.fsy[i] && s.v[i] != 0.0f) flux_zero = false;
+        for (size_t i = 0; i < (size_t)n * n * (n + 1); ++i) if (s.fsz[i] && s.w[i] != 0.0f) flux_zero = false;
+        CHECK(flux_zero, "zero normal flux through every solid face after 30 steps (bitwise)");
+        CHECK(smoke_mass(&s) > 0.0, "smoke survived around the obstacle (mass %.1f)", smoke_mass(&s));
+        wf_free(&f);
+        smoke_free(&s);
+    }
+
+    /* (d) conservation: (i) zero velocity + zero dissipation + zero forces ->
+     * bitwise mass; (ii) uniform +z velocity with the open top -> mass only
+     * leaves via the top, never created at the closed walls */
+    {
+        SmokeTile s; NsParams p;
+        const float org[3] = { 0, 0, 8 };
+        NS_SETUP();
+        p.buoyancy = 0.0f; p.vorticity = 0.0f; p.dissipation = 0.0f;  /* isolate advection */
+        p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 4.0f; p.emit_speed = 0.0f;
+        ns_step(&s, &p, &nv);
+        p.emit_on = 0;
+        const double m0 = smoke_mass(&s);
+        for (int k = 0; k < 10; ++k) ns_step(&s, &p, &nv);
+        const double m1 = smoke_mass(&s);
+        CHECK(m1 == m0, "ns: zero-force zero-dissipation steps conserve mass bitwise (%.6f -> %.6f)", m0, m1);
+        /* emission near the top, then uniform upward velocity -> the blob
+         * reaches the open top and leaves; dissipation is 0, so the ONLY sinks
+         * are the top outflow (and the semi-Lagrangian interpolation drift,
+         * bounded like v1's 1.02/step — the bitwise anchor is the zero-velocity
+         * case above). */
+        {
+            SmokeTile s3; NsParams p3;
+            const float org3[3] = { 0, 0, 15 };
+            smoke_init(&s3, n, bmin, bmax, 1u);
+            ns_make_params(&p3, &s3, &e.smoke, org3, 0.0f, 1.0f / 30.0f, 0.0f);
+            p3.buoyancy = 0.0f; p3.vorticity = 0.0f; p3.dissipation = 0.0f;
+            ns_reset(&s3, &p3);
+            p3.emit_on = 1; p3.emit_rate = 1.0f; p3.emit_radius = 3.0f; p3.emit_speed = 0.0f;
+            ns_step(&s3, &p3, &nv);
+            p3.emit_on = 0;
+            const double mm0 = smoke_mass(&s3);
+            const size_t nw3 = (size_t)n * n * (n + 1);
+            for (size_t i = 0; i < nw3; ++i) s3.w[i] = 8.0f;
+            double pp = mm0;
+            bool nc = true;
+            int st = 0;
+            for (int k = 0; k < 100; ++k) {
+                ns_step(&s3, &p3, &nv);
+                ++st;
+                const double m = smoke_mass(&s3);
+                if (m > pp * 1.05 + 1e-6) nc = false;
+                pp = m;
+                if (m < mm0 * 0.5) break;
+            }
+            CHECK(nc && pp < mm0,
+                  "open top (blob near top): mass drains via the top outflow only (%.3f -> %.3f in %d steps)",
+                  mm0, pp, st);
+            smoke_free(&s3);
+        }
+        smoke_free(&s);
+    }
+
+    /* (c2) flow-around: a solid pillar in a channel, uniform +x velocity —
+     * the projection must divert the flow around the pillar (±y), zero the
+     * wall-normal faces, and spread smoke to BOTH flanks of the pillar */
+    {
+        SmokeTile s; NsParams p;
+        const float org[3] = { -6, 0, 8 };
+        NS_SETUP();
+        /* solid pillar in the middle of the tile */
+        for (uint32_t k = 0; k < n; ++k)
+            for (uint32_t j = 0; j < n; ++j)
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float wx = bmin[0] + ((float)i + 0.5f) * (20.0f / n);
+                    const float wy = bmin[1] + ((float)j + 0.5f) * (20.0f / n);
+                    const float wz = bmin[2] + ((float)k + 0.5f) * (20.0f / n);
+                    if (fabsf(wx) < 2.0f && fabsf(wy) < 2.0f && wz > 2.0f && wz < 16.0f)
+                        s.solid[smoke_idx(&s, i, j, k)] = 1;
+                }
+        ns_build_solids(&s, nullptr);   /* rebuild face flags from the mask */
+        /* density blob west of the pillar + uniform +x flow */
+        p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 2.5f; p.emit_speed = 0.0f;
+        p.emit_ox = -6.0f;
+        ns_step(&s, &p, &nv);
+        p.emit_on = 0;
+        p.buoyancy = 0.0f; p.vorticity = 0.0f; p.dissipation = 0.0f;
+        for (int k = 0; k < 100; ++k) {
+            /* continuous +x momentum source (a closed box would just stop a
+             * one-shot uniform flow — incompressible: net flux must be 0) */
+            for (size_t i = 0; i < (size_t)(n + 1) * n * n; ++i) s.u[i] = s.fsx[i] ? 0.0f : 3.0f;
+            ns_step(&s, &p, &nv);
+        }
+        /* evidence: y-velocity developed near the pillar flanks (deflection) */
+        double vmag = 0.0;
+        for (size_t i = 0; i < (size_t)n * (n + 1) * n; ++i) vmag += fabs((double)s.v[i]);
+        CHECK(vmag > 1.0, "flow-around: tangential (y) velocity deflected around the pillar (|v| sum %.1f)", vmag);
+        /* smoke EAST of the pillar — only possible by flowing AROUND it
+         * (the pillar is solid; no-through is bitwise-pinned below) */
+        double east = 0.0, in_pillar = 0.0;
+        for (uint32_t k = 0; k < n; ++k)
+            for (uint32_t j = 0; j < n; ++j)
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float wx = bmin[0] + ((float)i + 0.5f) * (20.0f / n);
+                    const double d = s.density[smoke_idx(&s, i, j, k)];
+                    if (s.solid[smoke_idx(&s, i, j, k)]) in_pillar += d;
+                    else if (wx > 2.5f) east += d;
+                }
+        CHECK(east > 0.5 && in_pillar == 0.0,
+              "flow-around: smoke EAST of the pillar (went around, east %.2f; in-pillar %.2f == 0)",
+              east, in_pillar);
+        /* no-through still holds */
+        bool flux_zero = true;
+        for (size_t i = 0; i < (size_t)(n + 1) * n * n; ++i) if (s.fsx[i] && s.u[i] != 0.0f) flux_zero = false;
+        for (size_t i = 0; i < (size_t)n * (n + 1) * n; ++i) if (s.fsy[i] && s.v[i] != 0.0f) flux_zero = false;
+        for (size_t i = 0; i < (size_t)n * n * (n + 1); ++i) if (s.fsz[i] && s.w[i] != 0.0f) flux_zero = false;
+        CHECK(flux_zero, "flow-around: zero normal flux through the pillar faces after 100 steps (bitwise)");
+        smoke_free(&s);
+    }
+
+    /* (e) emission modes run and produce mass; mushroom has a stem phase */
+    {
+        for (int mode = 0; mode < 3; ++mode) {
+            SmokeTile s; NsParams p;
+            const float org[3] = { 0, 0, 6 };
+            e.smoke.mode = mode;
+            NS_SETUP();
+            p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 2.5f; p.emit_speed = 5.0f;
+            p.emit_phase = mode == WOOL_SMOKE_MUSHROOM ? 0.6f : 0.0f;  /* stem phase */
+            for (int k = 0; k < 10; ++k) { ns_step(&s, &p, &nv); p.emit_on = 0; }
+            CHECK(smoke_mass(&s) > 0.0, "emission mode %d produces smoke (mass %.1f)",
+                  mode, smoke_mass(&s));
+            smoke_free(&s);
+        }
+        e.smoke.mode = WOOL_SMOKE_BURST;
+    }
+
+    /* (f) old effect files (no v2 keys) load unchanged with solver defaults */
+    {
+        wf_mkdir("test-save");
+        FILE* fp = fopen("test-save/old_v1.scm", "wb");
+        fprintf(fp, "((version 1) (name \"old\") (smoke (enabled 1) (lifetime 3) "
+                    "(emission ((0 1) (1 0))) (buoyancy 2.2) (dissipation 0.35) "
+                    "(expansion 0.5) (grid 64) (steps 32) (seed 4242) (color 0.25 0.24 0.26))))\n");
+        fclose(fp);
+        s7_scheme* s7 = s7_init();
+        Effect e;
+        effect_defaults(&e);   /* the app loads into a defaults-initialised effect */
+        CHECK(effect_load(&e, "test-save/old_v1.scm", s7), "old (pre-v2) effect file loads");
+        {
+            Effect d;
+            effect_defaults(&d);   /* the solver-default fallbacks */
+            CHECK(e.smoke.solver == d.smoke.solver && e.smoke.iterations == d.smoke.iterations &&
+                  e.smoke.vorticity == d.smoke.vorticity && e.smoke.temperature == d.smoke.temperature &&
+                  e.smoke.obstacles == 1 && e.smoke.mode == WOOL_SMOKE_BURST &&
+                  e.smoke.perturb == d.smoke.perturb && e.smoke.perturb_seed == 20260130u &&
+                  e.smoke.has_hot == 0 &&
+                  e.smoke.buoyancy == 2.2f && e.smoke.grid == 64,
+                  "missing v2 keys fall back to solver defaults (ns/%u/obst=1/burst), old keys kept",
+                  d.smoke.iterations);
+        }
+        /* new keys round-trip: curl + mushroom + hot tint */
+        Effect a, b;
+        effect_defaults(&a);
+        a.smoke.solver = WOOL_SOLVER_CURL;
+        a.smoke.mode = WOOL_SMOKE_MUSHROOM;
+        a.smoke.has_hot = 1;
+        a.smoke.hot[0] = 1.0f; a.smoke.hot[1] = 0.45f; a.smoke.hot[2] = 0.1f;
+        a.smoke.iterations = 40; a.smoke.vorticity = 0.3f; a.smoke.temperature = 2.5f;
+        a.smoke.obstacles = 0; a.smoke.perturb = 0.7f; a.smoke.perturb_seed = 99u;
+        CHECK(effect_save(&a, "test-save/v2keys.scm"), "effect_save wrote v2 keys");
+        effect_defaults(&b);
+        CHECK(effect_load(&b, "test-save/v2keys.scm", s7), "effect_load read v2 keys");
+        CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "v2 keys round-trip bit-identical (curl/mushroom/hot/40)");
+        s7_free(s7);
+    }
+    noisevol_free(&nv);
+    #undef NS_SETUP
 }
 
 /* --- .plane noise volume ----------------------------------------------------------- */
@@ -541,6 +876,7 @@ int main(void) {
     test_smoke_mushroom();
     test_curves();
     test_smoke();
+    test_ns();
     test_noise_volume();
     test_field_plane();
     test_scene_determinism();

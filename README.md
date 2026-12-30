@@ -55,19 +55,36 @@ build prompt explicitly sanctions an exception for the **smoke/effects
 overlay**, which must remain a separate pass with its own pipeline:
 
 - a transparent pass composited over the opaque mesh pass;
-- a coarse 3D density tile (default 64³) advected with semi-Lagrangian
-  advection + buoyancy + dissipation (closed boundaries, zero net flux —
-  pinned by tests);
+- a coarse 3D tile (default 64³) — v2 runs **incompressible Navier–Stokes on a
+  staggered MAC grid** (velocity on cell faces, density + temperature at cell
+  centres) coupled to the voxel world: Stam-style stable fluids — buoyancy
+  from temperature, vorticity confinement, semi-Lagrangian advection, and a
+  Jacobi pressure projection (default 60 iterations, `(iterations …)` knob)
+  that makes the velocity divergence-free. The solid mask is sampled from
+  the world SDF once per scene (one n³ pass) and rebuilt when the terrain or
+  prop changes; solid MAC faces are zeroed before the projection (exact
+  no-through, free-slip tangentially), pressure gets Neumann ghost cells, so
+  smoke flows around the crystal prop, pools in craters, pours over ledges.
+  Emission modes: `burst` | `plume` | `mushroom` (hot compact burst + short
+  stem — the cap is a Rayleigh–Taylor vortex ring, seeded by `(perturb …)`
+  noise and stalling against the warmer ambient aloft). The cheap v1 model
+  survives as `(solver curl)` — in loom that is the far-field LOD impostor
+  while near effects run full NS. The sim runs at a fixed 30 Hz on GPU
+  compute (identical dispatches mirrored op-for-op on the CPU headless path);
 - an effects-local **raymarch** of the tile per pixel with a bounded step
   count, sampling light **analytically** (light colour × distance falloff +
   ambient; no shadow-map lookups), with soft depth fade against the opaque
-  depth buffer;
+  depth buffer. v2 samples the sim's `(density, temperature)` SSBO directly
+  (manual trilinear) and lerps the smoke colour cool → `(hot …)` by sampled
+  temperature;
 - precomputed noise volume exported as a `.plane` stack.
 
 The world stays extracted dual-grid meshes (Surface Nets over a dense SDF
 tile — same algorithm and boundary rules as loom). See AGENTS.md for the
 binding rules of the carve-out, including "state the cost of each technique
-in the code".
+in the code", and `docs/perf-v2.md` for the measured v2 budgets
+(64³ GPU step ≈ 1.8 ms ≤ 3 ms at 30 Hz; 96³ ≈ 5.3 ms, over budget, so 64³ is
+the documented default; GPU↔CPU parity pinned in `wool --headless`).
 
 ## Export format — the loom connection
 
@@ -75,19 +92,27 @@ Each authored effect saves as **one s7 file** (`<exe>/effects/<name>.scm`):
 
 ```scheme
 ((version 1)
- (name "nuke")   ; the default effect loaded on start
+ (name "explosion_corrosive")
  (light (enabled 1) (lifetime 1.2) (color 1.0 0.55 0.2)
-        (intensity ((0 9) (0.15 4) (1 0)))
-        (cr ((0 1) (1 1))) (cg ((0 1) (1 1))) (cb ((0 1) (1 1)))
-        (radius 10) (offset (0 0 1.5)))
+        (intensity ((0 9) (0.15 4) (1 0))) (radius 10) (offset (0 0 1.5)))
  (blast (enabled 1) (lifetime 0.8) (radius ((0 0.5) (0.12 7) (0.5 2) (1 0)))
-        (rise ((0 0) (1 0)))
         (noise 0.6) (seed 20260101) (stretch 1.8) (color 1.0 0.8 0.4))
  (sparks (enabled 1) (lifetime 1.5) (count 220) (speed ((0 14) (1 6)))
          (gravity 9) (size 0.35) (seed 777) (color 1.0 0.7 0.3))
  (smoke (enabled 1) (lifetime 3) (emission ((0 1) (0.3 0.6) (1 0)))
-        (buoyancy 2.2) (dissipation 0.35) (expansion 0.5) (scale 1)
-        (grid 64) (steps 32) (seed 4242) (color 0.25 0.24 0.26)))
+        (buoyancy 2.2) (dissipation 0.35) (expansion 0.5)
+        (grid 64) (steps 32) (seed 4242) (color 0.25 0.24 0.26)
+        ;; v2 solver keys — ALL OPTIONAL, version stays 1, old files load
+        ;; unchanged (missing keys keep the solver defaults):
+        (solver ns)            ; ns | curl (v1 fake — loom's far-field LOD impostor)
+        (iterations 60)        ; Jacobi pressure iterations
+        (vorticity 0.15)       ; confinement strength
+        (temperature 1.0)      ; temperature scale driving buoyancy
+        (hot 1.0 0.9 0.8)      ; optional hot tint (cool = color) for the render
+        (obstacles 1)          ; terrain coupling on/off
+        (mode burst)           ; burst | plume | mushroom
+        (perturb 0.2)          ; injection noise amplitude (RT seeding)
+        (perturb-seed 20260130)))
 ```
 
 An association list with `(version 1)` first, named blocks per layer, curves
@@ -129,18 +154,34 @@ submodules — no system SDK. First run generates `assets/noise3d/` (the
   curve evaluation determinism, smoke tile advection sanity (mass decreases
   with dissipation, bitwise conservation at zero force, closed boundaries
   never create mass), `.plane` noise volume load, field `.plane` stack
-  round-trip, scene determinism, `.manifold` prop writer/reader round-trip.
+  round-trip, scene determinism, `.manifold` prop writer/reader round-trip,
+  and the v2 NS suite: projection residual < 1e-3 pinned at the default
+  iteration count (sweep 20/30/40/60/80), 20-step bitwise determinism,
+  solids invariants (zero density in solids bitwise, zero normal flux through
+  every solid face bitwise, tangential wall velocity unchanged), flow-around
+  channel test, conservation, emission modes, old-file load + v2 round-trip.
 - `wool --headless` — builds the UI through the s7 layout, generates the
   fixed-seed scene, triggers the effect at the viewport centre, renders with
   the software path, writes `wool_headless.ppm` (blast peak) and
-  `wool_headless_smoke.ppm` — effect looks are diffable.
+  `wool_headless_smoke.ppm` — plus three v2 golden captures, each with
+  field-level CHECK evidence: `wool_headless_crater.ppm` (smoke pools in a
+  dug crater), `wool_headless_split.ppm` (smoke splits around the crystal
+  prop, zero density inside it bitwise), `wool_headless_mushroom.ppm`
+  (vortex-ring cap over a stem; the ring also reads at 96³).
+- `WOOL_SIM_GPU=1 ./wool --headless` — GPU↔CPU parity on a headless Vulkan
+  device: 20 full NS steps GPU vs CPU over u/v/w/density/temp (bitwise if
+  achievable, else the stated tolerance ≤ 1e-4 — measured 4.2e-6 on Arc
+  B580; see docs/perf-v2.md), plus `[perf]` GPU phase times and the
+  64³/96³ × iterations 20/30/40/60 sweeps. `WOOL_SIM_GPU_TRACE=1`,
+  `WOOL_SIM_GPU_STEPS=<k>` trace per-step divergence.
 - Debug hooks: `WOOL_WIN=WxH`, `WOOL_LOG=<path>`, `WOOL_PROFILE=1`,
   `WOOL_TEST_QUIT_AT=<frame>`, `WOOL_DUMP_FRAME=<path>`, `WOOL_MESH_SW=1`,
-  `WOOL_LOAD=<effect.scm>`, `WOOL_TRIGGER_AT=<sx,sy>`, `WOOL_EFFECT=<name>`.
+  `WOOL_LOAD=<effect.scm>`, `WOOL_TRIGGER_AT=<sx,sy>`, `WOOL_EFFECT=<name>`,
+  `WOOL_SIM_GPU=1` (+`_TRACE`/`_STEPS`), `WOOL_IGNORE_QUIT=1`.
 - All diagnostics go to **`wool-debug.log` next to the binary** (truncated per
   run, flushed per line; `[perf]`/`[stats]` file-only; `WOOL_LOG=<path>`
   overrides). Performance claims come from `[perf]` timings there, never
-  speculation.
+  speculation — v2's measured budget table is in `docs/perf-v2.md`.
 
 ## Repository map
 
@@ -157,16 +198,21 @@ src/curveview.h   ST_CURVE plugin (the curve editor widget)
 src/preview_sw.h  software raster + blast builder + spark billboards (headless/fallback)
 src/preview_gpu.h Vulkan preview: loom's mesh pipeline + spark/smoke overlay passes
 src/wool.h/.h     app state, s7 UI build, scene, rack, events, run loop, headless
+src/nsgpu.h       v2 NS smoke on GPU compute (headless device or the renderer's)
 src/*.scm         UI in s7: common/palette/tuning + one module per panel + init
 shaders/          layer/line (field backend) + mesh/shadow/overlay + spark/smoke
+                  + ns.comp (the v2 solver, pass per push constant)
 tests/test_wool.c wool-tests
 utility/make_prop.c  authors assets/prop/crystal.manifold
+docs/perf-v2.md   measured v2 budgets: 64³/96³ x iterations, GPU phases, parity
 ```
 
 ## Open decisions (assumptions stated, not guessed silently)
 
-- Smoke grid resolution / step count vs. frame budget — measure `[perf]`
-  first, then pick (defaults 64³ / 32 steps are the starting hypothesis).
+- Smoke grid resolution / step count vs. frame budget — **measured**
+  (docs/perf-v2.md): 64³ GPU step 1.7–1.8 ms ≤ 3 ms at 30 Hz, raymarch step
+  count 32 unchanged; 96³ is 5.3 ms (over budget) and stays a user option,
+  not the default — the vortex ring reads at both (golden captures).
 - Sparks in loom's 4-point-light budget vs. purely emissive overlay —
   currently purely emissive.
 - Emissive representation in loom's PBR-lite table — wool uses an extra

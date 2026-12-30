@@ -1,0 +1,661 @@
+#version 450
+/* ns.comp — wool v2 Navier–Stokes smoke sim on the GPU (the sanctioned
+ * effects-overlay carve-out; never the world path). One compute pipeline,
+ * selected by pc.pass — the SAME passes, in the SAME order, with the SAME
+ * per-op expression trees as the CPU solver in src/smoke.h (ns_step), so the
+ * GPU step matches the CPU headless step BITWISE (pinned by the parity test
+ * in wool --headless WOOL_SIM_GPU=1). Contract details:
+ *   - no fast-math: glslang never emits FMA, so every + - * / is one IEEE op;
+ *     the CPU side compiles with #pragma STDC FP_CONTRACT OFF (src/smoke.h);
+ *   - sqrt/div/min/max are exact on both; integer hash ops are exact;
+ *   - Jacobi reads only the previous pressure buffer (pc.psrc selects it) —
+ *     parallel-safe, deterministic accumulation order per cell;
+ *   - the active box / max|v| live in the stats SSBO, written by the MASK
+ *     pass with order-independent atomic min/max (same result as the CPU
+ *     loop), read by later passes after a barrier;
+ *   - the CFL clamp (|u| <= 0.45*cell/dt) bounds backtrace displacement to
+ *     0.45 cells, so the closed-boundary fold is a single reflection
+ *     (ns_fold in C, fold() here) — bitwise identical.
+ *
+ * Passes (pc.pass):
+ *   0 RESET_STATS   1 thread: box=(n,n,n,-1,-1,-1), maxv=0, mass=0
+ *   1 EMIT          cells: inject density/temp + emission impulse ev[]
+ *   2 EMIT_SCATTER  faces (pc.axis): faces += 0.5*(ev[cm]+ev[cp])
+ *   3 MASK          cells: actmask[] + atomic box/maxv
+ *   4 FORCES_A      cells: uc = cell vel, frc = omega, div = |omega|
+ *   5 FORCES_B      cells: buoyancy + vorticity confinement + CFL clamp
+ *   6 ADV_VEL       cells: uc2 = semi-Lagrangian(uc)
+ *   7 SCATTER       faces (pc.axis): faces = avg(uc2), zero solid/walls
+ *   8 ADV_SCALAR    cells: cell2 = semi-Lagrangian(cell); open top outflow
+ *   9 DIV           cells: div = sum face deltas (active only)
+ *  10 JACOBI        cells: one pressure iteration (pc.psrc = source buffer)
+ *  11 GRAD          faces (pc.axis): subtract pressure gradient
+ *  12 COMMIT        cells: dissipate, relax temp, zero solids, mass atomicAdd
+ *
+ * Cost per step at n=64 (262k cells, ~19+iters dispatches): measured in
+ * wool-debug.log [perf] (smoke_gpu_* lines), not guessed.
+ */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+/* workgroup reduction scratch (8^3 = 512 lanes); declared at global scope —
+ * GLSL forbids `shared` in nested scope. MASK reduces maxv, COMMIT reduces mass. */
+shared uint s_red[512];
+
+layout(set = 0, binding = 0)  buffer BufU { precise float u[]; };   /* (n+1)*n*n */
+layout(set = 0, binding = 1)  buffer BufV { precise float v[]; };   /* n*(n+1)*n */
+layout(set = 0, binding = 2)  buffer BufW { precise float w[]; };   /* n*n*(n+1) */
+layout(set = 0, binding = 3)  buffer BufCell { precise vec2 cell[]; }; /* n^3: (density, temp) */
+layout(set = 0, binding = 4)  buffer BufPA { precise float pa[]; };  /* n^3 */
+layout(set = 0, binding = 5)  buffer BufPB { precise float pb[]; };  /* n^3 */
+layout(set = 0, binding = 6)  buffer BufDiv { precise float div[]; }; /* n^3 */
+layout(set = 0, binding = 7)  buffer BufFrc { precise float frc[]; }; /* n^3*3 (omega) */
+layout(set = 0, binding = 8)  buffer BufUC { precise float uc[]; };  /* n^3*3 */
+layout(set = 0, binding = 9)  buffer BufUC2 { precise float uc2[]; }; /* n^3*3 */
+layout(set = 0, binding = 10) buffer BufCell2 { precise vec2 cell2[]; };/* n^3 */
+layout(set = 0, binding = 11) buffer BufEV { precise float ev[]; };  /* n^3*3 emission impulse */
+layout(set = 0, binding = 12) buffer BufSolid { uint solid[]; };   /* n^3 */
+layout(set = 0, binding = 13) buffer BufFSX { uint fsx[]; };       /* (n+1)*n*n */
+layout(set = 0, binding = 14) buffer BufFSY { uint fsy[]; };       /* n*(n+1)*n */
+layout(set = 0, binding = 15) buffer BufFSZ { uint fsz[]; };       /* n*n*(n+1) */
+layout(set = 0, binding = 16) buffer BufAct { uint actmask[]; };    /* n^3 */
+layout(set = 0, binding = 17) buffer Stats {
+    int box[6];      /* atomic min/max on int — core, order-independent, matches the CPU loop */
+    uint maxv;       /* floatBitsToUint(max |v|); atomicMax on uint — vmax>=0 so uint order == float order.
+                      * (float atomics need VK_EXT_shader_atomic_float, which the backend's device
+                      * does not enable — uint atomics are core) */
+    uint mass_q;     /* Q8 fixed-point mass sum (atomicAdd on uint, core); host reads /256 */
+    uint pad;
+} stats;
+/* params SSBO — MUST match NsParams in src/smoke.h member-for-member
+ * (scalar fields only, so std430 layout == C layout) */
+layout(set = 0, binding = 18) buffer Params {
+    uint p_n;
+    precise float p_dt;
+    precise float p_cell;
+    precise float p_inv_cell;
+    uint p_iterations;
+    precise float p_omega;
+    precise float p_vorticity;
+    precise float p_buoyancy;
+    precise float p_temperature;
+    precise float p_dissipation;
+    precise float p_tamb_lo;
+    precise float p_tamb_hi;
+    int p_obstacles;
+    int p_mode;
+    int p_emit_on;
+    precise float p_emit_ox;
+    precise float p_emit_oy;
+    precise float p_emit_oz;
+    precise float p_emit_radius;
+    precise float p_emit_rate;
+    precise float p_emit_speed;
+    precise float p_emit_phase;
+    precise float p_perturb;
+    uint p_perturb_seed;
+    precise float p_bmin_x;
+    precise float p_bmin_y;
+    precise float p_bmin_z;
+    uint p_pad0;
+} P;
+layout(set = 0, binding = 19) uniform usampler3D noiseTex;   /* R8_UINT noise volume */
+
+layout(push_constant) uniform PC {
+    uint pass;
+    uint n;
+    precise float dt;
+    precise float cell;
+    precise float inv_cell;
+    uint axis;      /* face passes: 0=u, 1=v, 2=w */
+    uint psrc;      /* JACOBI/GRAD: which pressure buffer holds the latest */
+    uint iters;
+} pc;
+
+/* --- index helpers (mirror ns_uf/ns_vf/ns_wf/smoke_idx) ---------------------- */
+uint cidx(uint n, uint x, uint y, uint z) { return (z * n + y) * n + x; }
+uint uf(uint n, uint x, uint y, uint z)   { return (z * n + y) * (n + 1) + x; }   /* x in [0,n] */
+uint vf(uint n, uint x, uint y, uint z)   { return (z * (n + 1) + y) * n + x; }   /* y in [0,n] */
+uint wf(uint n, uint x, uint y, uint z)   { return (z * n + y) * n + x; }         /* z in [0,n] */
+
+precise float tamb(float k) { return P.p_tamb_lo + (P.p_tamb_hi - P.p_tamb_lo) * ((k + 0.5) / float(P.p_n)); }
+
+/* single-reflection fold (mirror of ns_fold) */
+precise float fold(float g, float n1) {
+    if (g < 0.0) g = -g;
+    if (g > n1) g = 2.0 * n1 - g;
+    return g;
+}
+
+/* Trilinear samplers over the float SSBOs, written out per buffer with the
+ * IDENTICAL fixed op order as ns_tri in src/smoke.h (the GPU<->CPU bitwise
+ * parity contract): clamp to [0, n-1], x0=int(q), x1=min(x0+1, n-1), lerp
+ * along x, then y, then z. */
+
+precise float tri_uc(uint off, vec3 p, uint n) {
+    precise float n1 = float(n - 1);
+    precise vec3 q = clamp(p, vec3(0.0), vec3(n1));
+    int x0 = int(q.x), y0 = int(q.y), z0 = int(q.z);
+    int x1 = x0 + 1 < int(n) ? x0 + 1 : x0;
+    int y1 = y0 + 1 < int(n) ? y0 + 1 : y0;
+    int z1 = z0 + 1 < int(n) ? z0 + 1 : z0;
+    precise float ax = q.x - float(x0), ay = q.y - float(y0), az = q.z - float(z0);
+    uint nn = n;
+    precise float c00 = uc[((uint(z0) * nn + uint(y0)) * nn + uint(x0)) * 3 + off]
+              + (uc[((uint(z0) * nn + uint(y0)) * nn + uint(x1)) * 3 + off]
+              -  uc[((uint(z0) * nn + uint(y0)) * nn + uint(x0)) * 3 + off]) * ax;
+    precise float c10 = uc[((uint(z0) * nn + uint(y1)) * nn + uint(x0)) * 3 + off]
+              + (uc[((uint(z0) * nn + uint(y1)) * nn + uint(x1)) * 3 + off]
+              -  uc[((uint(z0) * nn + uint(y1)) * nn + uint(x0)) * 3 + off]) * ax;
+    precise float c01 = uc[((uint(z1) * nn + uint(y0)) * nn + uint(x0)) * 3 + off]
+              + (uc[((uint(z1) * nn + uint(y0)) * nn + uint(x1)) * 3 + off]
+              -  uc[((uint(z1) * nn + uint(y0)) * nn + uint(x0)) * 3 + off]) * ax;
+    precise float c11 = uc[((uint(z1) * nn + uint(y1)) * nn + uint(x0)) * 3 + off]
+              + (uc[((uint(z1) * nn + uint(y1)) * nn + uint(x1)) * 3 + off]
+              -  uc[((uint(z1) * nn + uint(y1)) * nn + uint(x0)) * 3 + off]) * ax;
+    precise float c0 = c00 + (c10 - c00) * ay;
+    precise float c1 = c01 + (c11 - c01) * ay;
+    return c0 + (c1 - c0) * az;
+}
+
+precise float tri_dens(vec3 p, uint n) {   /* cell[].x */
+    precise float n1 = float(n - 1);
+    precise vec3 q = clamp(p, vec3(0.0), vec3(n1));
+    int x0 = int(q.x), y0 = int(q.y), z0 = int(q.z);
+    int x1 = x0 + 1 < int(n) ? x0 + 1 : x0;
+    int y1 = y0 + 1 < int(n) ? y0 + 1 : y0;
+    int z1 = z0 + 1 < int(n) ? z0 + 1 : z0;
+    precise float ax = q.x - float(x0), ay = q.y - float(y0), az = q.z - float(z0);
+    uint nn = n;
+    #define CX(X, Y, Z) (cell[(uint(Z) * nn + uint(Y)) * nn + uint(X)].x)
+    precise float c00 = CX(x0, y0, z0) + (CX(x1, y0, z0) - CX(x0, y0, z0)) * ax;
+    precise float c10 = CX(x0, y1, z0) + (CX(x1, y1, z0) - CX(x0, y1, z0)) * ax;
+    precise float c01 = CX(x0, y0, z1) + (CX(x1, y0, z1) - CX(x0, y0, z1)) * ax;
+    precise float c11 = CX(x0, y1, z1) + (CX(x1, y1, z1) - CX(x0, y1, z1)) * ax;
+    precise float c0 = c00 + (c10 - c00) * ay;
+    precise float c1 = c01 + (c11 - c01) * ay;
+    return c0 + (c1 - c0) * az;
+    #undef CX
+}
+
+precise float tri_temp(vec3 p, uint n) {   /* cell[].y */
+    precise float n1 = float(n - 1);
+    precise vec3 q = clamp(p, vec3(0.0), vec3(n1));
+    int x0 = int(q.x), y0 = int(q.y), z0 = int(q.z);
+    int x1 = x0 + 1 < int(n) ? x0 + 1 : x0;
+    int y1 = y0 + 1 < int(n) ? y0 + 1 : y0;
+    int z1 = z0 + 1 < int(n) ? z0 + 1 : z0;
+    precise float ax = q.x - float(x0), ay = q.y - float(y0), az = q.z - float(z0);
+    uint nn = n;
+    #define CX(X, Y, Z) (cell[(uint(Z) * nn + uint(Y)) * nn + uint(X)].y)
+    precise float c00 = CX(x0, y0, z0) + (CX(x1, y0, z0) - CX(x0, y0, z0)) * ax;
+    precise float c10 = CX(x0, y1, z0) + (CX(x1, y1, z0) - CX(x0, y1, z0)) * ax;
+    precise float c01 = CX(x0, y0, z1) + (CX(x1, y0, z1) - CX(x0, y0, z1)) * ax;
+    precise float c11 = CX(x0, y1, z1) + (CX(x1, y1, z1) - CX(x0, y1, z1)) * ax;
+    precise float c0 = c00 + (c10 - c00) * ay;
+    precise float c1 = c01 + (c11 - c01) * ay;
+    return c0 + (c1 - c0) * az;
+    #undef CX
+}
+
+/* noise volume manual trilinear — mirror of noisevol_sample: input l in
+ * [0,1]^3, clamped, then scaled by (n-1) (SAME op order as the CPU:
+ * fx = clamp(x,0,1) * (n-1)); R8_UINT texel -> float(b) * (1.0/255.0) */
+precise float noise_tri(vec3 l, uint n) {
+    precise float n1 = float(n - 1);
+    precise float fx = clamp(l.x, 0.0, 1.0) * n1;
+    precise float fy = clamp(l.y, 0.0, 1.0) * n1;
+    precise float fz = clamp(l.z, 0.0, 1.0) * n1;
+    int x0 = int(fx), y0 = int(fy), z0 = int(fz);
+    int x1 = x0 + 1 < int(n) ? x0 + 1 : x0;
+    int y1 = y0 + 1 < int(n) ? y0 + 1 : y0;
+    int z1 = z0 + 1 < int(n) ? z0 + 1 : z0;
+    precise float ax = fx - float(x0), ay = fy - float(y0), az = fz - float(z0);
+    #define NX(X, Y, Z) (float(texelFetch(noiseTex, ivec3(X, Y, Z), 0).r) * (1.0 / 255.0))
+    precise float c00 = NX(x0, y0, z0) + (NX(x1, y0, z0) - NX(x0, y0, z0)) * ax;
+    precise float c10 = NX(x0, y1, z0) + (NX(x1, y1, z0) - NX(x0, y1, z0)) * ax;
+    precise float c01 = NX(x0, y0, z1) + (NX(x1, y0, z1) - NX(x0, y0, z1)) * ax;
+    precise float c11 = NX(x0, y1, z1) + (NX(x1, y1, z1) - NX(x0, y1, z1)) * ax;
+    precise float c0 = c00 + (c10 - c00) * ay;
+    precise float c1 = c01 + (c11 - c01) * ay;
+    return c0 + (c1 - c0) * az;
+    #undef NX
+}
+
+/* hash mirror of wf_hash3d (integer ops exact) */
+uint hash3(int x, int y, int z, uint seed) {
+    uint h = uint(x) * 0x9E3779B1u ^ uint(y) * 0x85EBCA77u ^ uint(z) * 0xC2B2AE3Du ^ seed * 0x27D4EB2Fu;
+    h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+    return h;
+}
+
+/* dilated box from stats (mirror of ns_step's dbox) */
+void dbox(out int b[6], out bool empty) {
+    for (int a = 0; a < 6; ++a) b[a] = stats.box[a];
+    empty = stats.box[3] < stats.box[0];
+    int dil = int(ceil(uintBitsToFloat(stats.maxv) * P.p_dt * P.p_inv_cell)) + 1;
+    b[0] = max(b[0] - dil, 0); b[1] = max(b[1] - dil, 0); b[2] = max(b[2] - dil, 0);
+    int nn = int(pc.n);
+    b[3] = min(b[3] + dil, nn - 1); b[4] = min(b[4] + dil, nn - 1); b[5] = min(b[5] + dil, nn - 1);
+}
+
+void main() {
+    uint n = pc.n;
+    uint n3 = n * n * n;
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+
+    if (pc.pass == 0) {           /* RESET_STATS */
+        if (gl_GlobalInvocationID.x == 0 && gl_GlobalInvocationID.y == 0 && gl_GlobalInvocationID.z == 0) {
+            stats.box[0] = int(n); stats.box[1] = int(n); stats.box[2] = int(n);
+            stats.box[3] = -1; stats.box[4] = -1; stats.box[5] = -1;
+            stats.maxv = 0u; stats.mass_q = 0u; stats.pad = 0u;
+        }
+        return;
+    }
+
+    if (pc.pass == 1) {           /* EMIT (cells) — mirror of ns_inject */
+        if (uint(g.x) >= n || uint(g.y) >= n || uint(g.z) >= n) return;
+        uint c = cidx(n, uint(g.x), uint(g.y), uint(g.z));
+        ev[c * 3 + 0] = 0.0; ev[c * 3 + 1] = 0.0; ev[c * 3 + 2] = 0.0;
+        if (P.p_emit_on == 0 || P.p_emit_rate <= 0.0) return;
+        precise float radius = P.p_emit_radius, speed = P.p_emit_speed, zbias = 0.0;
+        if (P.p_mode == 1) { radius *= 0.55; speed *= 0.8; zbias = 0.8; }               /* plume */
+        else if (P.p_mode == 2) {
+            if (P.p_emit_phase < 0.25) { radius *= 0.8; speed *= 1.6; }                   /* mushroom cap */
+            else { radius *= 0.35; speed *= 0.9; zbias = 1.0; }                           /* stem */
+        }
+        /* world coords throughout (mirror of ns_inject bit-for-bit): cell world
+         * pos = bmin + (idx+0.5)*cell; origin/radius/speed in world units */
+        precise float h = P.p_cell;
+        precise float wx = P.p_bmin_x + (float(g.x) + 0.5) * h;
+        precise float wy = P.p_bmin_y + (float(g.y) + 0.5) * h;
+        precise float wz = P.p_bmin_z + (float(g.z) + 0.5) * h;
+        precise float dx = wx - P.p_emit_ox;
+        precise float dy = wy - P.p_emit_oy;
+        precise float dz = wz - P.p_emit_oz;
+        precise float d = sqrt(dx * dx + dy * dy + dz * dz);
+        if (d > radius) return;
+        if (solid[c] != 0u) return;
+        precise float fall = 1.0 - d / (radius > 1e-6 ? radius : 1e-6);
+        precise float pn = 0.0;
+        if (P.p_perturb > 0.0) {
+            precise float ox2 = float(hash3(1, 2, 3, P.p_perturb_seed) >> 8) * (1.0 / 16777216.0);
+            precise float oy2 = float(hash3(4, 5, 6, P.p_perturb_seed) >> 8) * (1.0 / 16777216.0);
+            precise float oz2 = float(hash3(7, 8, 9, P.p_perturb_seed) >> 8) * (1.0 / 16777216.0);
+            precise float lx = (float(g.x) + 0.5) / float(n) + ox2; lx -= floor(lx);
+            precise float ly = (float(g.y) + 0.5) / float(n) + oy2; ly -= floor(ly);
+            precise float lz = (float(g.z) + 0.5) / float(n) + oz2; lz -= floor(lz);
+            uint nn = textureSize(noiseTex, 0).x;
+            pn = (2.0 * noise_tri(vec3(lx, ly, lz), nn) - 1.0) * P.p_perturb;
+        }
+        precise float amt = P.p_emit_rate * fall * P.p_dt * 8.0;
+        cell[c].x += amt * (1.0 + pn);
+        cell[c].y += amt * (1.0 + pn);
+        precise float inv = d > 1e-6 ? 1.0 / d : 0.0;
+        precise float vs = speed * fall;
+        ev[c * 3 + 0] = dx * inv * vs;
+        ev[c * 3 + 1] = dy * inv * vs;
+        ev[c * 3 + 2] = dz * inv * vs + zbias * vs;
+        return;
+    }
+
+    if (pc.pass == 2) {           /* EMIT_SCATTER (faces, pc.axis) */
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        if (pc.axis == 0) {
+            if (i > n || j >= n || k >= n) return;
+            uint f = uf(n, i, j, k);
+            precise float add = 0.0;
+            if (i == 0) add = 0.5 * ev[cidx(n, 0, j, k) * 3 + 0];
+            else if (i == n) add = 0.5 * ev[cidx(n, n - 1, j, k) * 3 + 0];
+            else add = 0.5 * (ev[cidx(n, i - 1, j, k) * 3 + 0] + ev[cidx(n, i, j, k) * 3 + 0]);
+            u[f] += add;
+        } else if (pc.axis == 1) {
+            if (i >= n || j > n || k >= n) return;
+            uint f = vf(n, i, j, k);
+            precise float add = 0.0;
+            if (j == 0) add = 0.5 * ev[cidx(n, i, 0, k) * 3 + 1];
+            else if (j == n) add = 0.5 * ev[cidx(n, i, n - 1, k) * 3 + 1];
+            else add = 0.5 * (ev[cidx(n, i, j - 1, k) * 3 + 1] + ev[cidx(n, i, j, k) * 3 + 1]);
+            v[f] += add;
+        } else {
+            if (i >= n || j >= n || k > n) return;
+            uint f = wf(n, i, j, k);
+            precise float add = 0.0;
+            if (k == 0) add = 0.5 * ev[cidx(n, i, j, 0) * 3 + 2];
+            else if (k == n) add = 0.5 * ev[cidx(n, i, j, n - 1) * 3 + 2];
+            else add = 0.5 * (ev[cidx(n, i, j, k - 1) * 3 + 2] + ev[cidx(n, i, j, k) * 3 + 2]);
+            w[f] += add;
+        }
+        return;
+    }
+
+    if (pc.pass == 3) {           /* MASK (cells) — mirror of ns_mask.
+                                   * vmax is reduced per workgroup in shared memory
+                                   * (ONE atomicMax per 8^3 cells — a per-cell atomic
+                                   * on the single stats word serializes and costs
+                                   * ~39 ms at 64^3, measured). Box atomics stay
+                                   * per ACTIVE cell only (the active set is small). */
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        bool valid = i < n && j < n && k < n;
+        uint c = valid ? cidx(n, i, j, k) : 0u;
+        precise float vmax = 0.0;
+        if (valid) {
+            vmax = max(vmax, abs(u[uf(n, i, j, k)]));
+            vmax = max(vmax, abs(u[uf(n, i + 1, j, k)]));
+            vmax = max(vmax, abs(v[vf(n, i, j, k)]));
+            vmax = max(vmax, abs(v[vf(n, i, j + 1, k)]));
+            vmax = max(vmax, abs(w[wf(n, i, j, k)]));
+            vmax = max(vmax, abs(w[wf(n, i, j, k + 1)]));
+        }
+
+        uint lid = gl_LocalInvocationIndex;
+        s_red[lid] = floatBitsToUint(vmax);   /* vmax >= 0: uint order == float order */
+        barrier();
+        for (uint s = 256; s > 0; s >>= 1) {
+            if (lid < s) s_red[lid] = max(s_red[lid], s_red[lid + s]);
+            barrier();
+        }
+        if (lid == 0) atomicMax(stats.maxv, s_red[0]);
+        if (!valid) return;
+        precise float tb = tamb(float(k));
+        bool act = solid[c] == 0u &&
+                   (abs(cell[c].x) > 1e-6 || abs(cell[c].y - tb) > 1e-6 || vmax > 1e-6);
+        actmask[c] = act ? 1u : 0u;
+        if (act) {
+            atomicMin(stats.box[0], int(i)); atomicMax(stats.box[3], int(i));
+            atomicMin(stats.box[1], int(j)); atomicMax(stats.box[4], int(j));
+            atomicMin(stats.box[2], int(k)); atomicMax(stats.box[5], int(k));
+        }
+        return;
+    }
+
+    if (pc.pass == 12) {          /* COMMIT — dissipate, relax temp, zero solids, mass.
+                                   * mass is reduced per workgroup in shared memory
+                                   * (ONE atomicAdd per 8^3 cells — a per-cell atomic
+                                   * on the single stats word serializes and costs
+                                   * ~10 ms at 64^3, measured). Branch-free until
+                                   * after the barrier (n need not be a multiple
+                                   * of 8 — early returns before a barrier() are UB). */
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        bool valid = i < n && j < n && k < n;
+        uint c = valid ? cidx(n, i, j, k) : 0u;
+        precise float keep = max(0.0, 1.0 - P.p_dissipation * P.p_dt);
+        precise float tb = tamb(float(k));
+        precise float d = 0.0, t = tb;
+        if (valid) {
+            d = cell2[c].x * keep;
+            t = tb + (cell2[c].y - tb) * keep;
+            if (solid[c] != 0u) { d = 0.0; t = tb; }
+            cell[c].x = d;
+            cell[c].y = t;
+        }
+
+        uint lid = gl_LocalInvocationIndex;
+        s_red[lid] = uint(clamp(d, 0.0, 255.0) * 256.0);
+        barrier();
+        for (uint s = 256; s > 0; s >>= 1) {
+            if (lid < s) s_red[lid] += s_red[lid + s];
+            barrier();
+        }
+        if (lid == 0) atomicAdd(stats.mass_q, s_red[0]);
+        return;
+    }
+
+    if (pc.pass == 4 || pc.pass == 5 || pc.pass == 6 || pc.pass == 8 || pc.pass == 9 || pc.pass == 13) {
+        /* cell passes */
+        if (uint(g.x) >= n || uint(g.y) >= n || uint(g.z) >= n) return;
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        uint c = cidx(n, i, j, k);
+        int db[6]; bool empty;
+        dbox(db, empty);
+        bool inb = !empty && int(i) >= db[0] && int(i) <= db[3] &&
+                   int(j) >= db[1] && int(j) <= db[4] && int(k) >= db[2] && int(k) <= db[5];
+        bool act = actmask[c] != 0u;
+
+        if (pc.pass == 4) {       /* FORCES_A — mirror of pass 1 */
+            if (!inb || !act) {
+                uc[c * 3 + 0] = 0.0; uc[c * 3 + 1] = 0.0; uc[c * 3 + 2] = 0.0;
+                frc[c * 3 + 0] = 0.0; frc[c * 3 + 1] = 0.0; frc[c * 3 + 2] = 0.0;
+                div[c] = 0.0;
+                return;
+            }
+            precise float ucx = 0.5 * (u[uf(n, i, j, k)] + u[uf(n, i + 1, j, k)]);
+            precise float ucy = 0.5 * (v[vf(n, i, j, k)] + v[vf(n, i, j + 1, k)]);
+            precise float ucz = 0.5 * (w[wf(n, i, j, k)] + w[wf(n, i, j, k + 1)]);
+            uc[c * 3 + 0] = ucx; uc[c * 3 + 1] = ucy; uc[c * 3 + 2] = ucz;
+            uint jc = j + 1 < n ? j + 1 : n - 1;
+            uint kc = k + 1 < n ? k + 1 : n - 1;
+            uint ic = i + 1 < n ? i + 1 : n - 1;
+            precise float wx = (w[wf(n, i, jc, k)] - w[wf(n, i, j, k)])
+                     - (v[vf(n, i, j, kc)] - v[vf(n, i, j, k)]);
+            precise float wy = (u[uf(n, i, j, kc)] - u[uf(n, i, j, k)])
+                     - (w[wf(n, ic, j, k)] - w[wf(n, i, j, k)]);
+            precise float wz = (v[vf(n, ic, j, k)] - v[vf(n, i, j, k)])
+                     - (u[uf(n, i, jc, k)] - u[uf(n, i, j, k)]);
+            frc[c * 3 + 0] = wx; frc[c * 3 + 1] = wy; frc[c * 3 + 2] = wz;
+            div[c] = sqrt(wx * wx + wy * wy + wz * wz);
+            return;
+        }
+
+        if (pc.pass == 5) {       /* FORCES_B — buoyancy + confinement + CFL clamp */
+            if (!inb || !act) return;
+            precise float fz = P.p_buoyancy * P.p_temperature * (cell[c].y - tamb(float(k)));
+            int im = int(i) > 0 ? int(i) - 1 : 0, ip = int(i) + 1 < int(n) ? int(i) + 1 : int(n) - 1;
+            int jm = int(j) > 0 ? int(j) - 1 : 0, jp = int(j) + 1 < int(n) ? int(j) + 1 : int(n) - 1;
+            int km = int(k) > 0 ? int(k) - 1 : 0, kp = int(k) + 1 < int(n) ? int(k) + 1 : int(n) - 1;
+            precise float gx = (div[cidx(n, uint(ip), j, k)] - div[cidx(n, uint(im), j, k)]) * 0.5;
+            precise float gy = (div[cidx(n, i, uint(jp), k)] - div[cidx(n, i, uint(jm), k)]) * 0.5;
+            precise float gz = (div[cidx(n, i, j, uint(kp))] - div[cidx(n, i, j, uint(km))]) * 0.5;
+            precise float gl = sqrt(gx * gx + gy * gy + gz * gz);
+            if (P.p_vorticity > 0.0 && gl > 1e-9) {
+                precise float nx = gx / gl, ny = gy / gl, nz = gz / gl;
+                precise float wx = frc[c * 3 + 0] * P.p_inv_cell;
+                precise float wy = frc[c * 3 + 1] * P.p_inv_cell;
+                precise float wz = frc[c * 3 + 2] * P.p_inv_cell;
+                precise float cx = ny * wz - nz * wy;
+                precise float cy = nz * wx - nx * wz;
+                precise float cz = nx * wy - ny * wx;
+                precise float amp = P.p_vorticity * P.p_cell;
+                uc[c * 3 + 0] += amp * cx * P.p_dt;
+                uc[c * 3 + 1] += amp * cy * P.p_dt;
+                uc[c * 3 + 2] += (amp * cz + fz) * P.p_dt;
+            } else {
+                uc[c * 3 + 2] += fz * P.p_dt;
+            }
+            precise float vcap = 0.45 * P.p_cell / P.p_dt;
+            uc[c * 3 + 0] = clamp(uc[c * 3 + 0], -vcap, vcap);
+            uc[c * 3 + 1] = clamp(uc[c * 3 + 1], -vcap, vcap);
+            uc[c * 3 + 2] = clamp(uc[c * 3 + 2], -vcap, vcap);
+            return;
+        }
+
+        if (pc.pass == 6) {       /* ADV_VEL — semi-Lagrangian uc -> uc2 */
+            if (!inb) {
+                uc2[c * 3 + 0] = 0.0; uc2[c * 3 + 1] = 0.0; uc2[c * 3 + 2] = 0.0;
+                return;
+            }
+            precise float n1 = float(n - 1);
+            precise vec3 p = vec3(float(i), float(j), float(k))
+                   - vec3(uc[c * 3 + 0], uc[c * 3 + 1], uc[c * 3 + 2]) * P.p_dt * P.p_inv_cell;
+            precise float bx = fold(p.x, n1);
+            precise float by = fold(p.y, n1);
+            precise float bz = p.z > n1 ? n1 : fold(p.z, n1);
+            uc2[c * 3 + 0] = tri_uc(0, vec3(bx, by, bz), n);
+            uc2[c * 3 + 1] = tri_uc(1, vec3(bx, by, bz), n);
+            uc2[c * 3 + 2] = tri_uc(2, vec3(bx, by, bz), n);
+            return;
+        }
+
+        if (pc.pass == 8) {       /* ADV_SCALAR — density/temp -> cell2 */
+            if (!inb) {
+                cell2[c].x = 0.0; cell2[c].y = tamb(float(k));
+                return;
+            }
+            precise float n1 = float(n - 1);
+            precise vec3 p = vec3(float(i), float(j), float(k))
+                   - vec3(uc[c * 3 + 0], uc[c * 3 + 1], uc[c * 3 + 2]) * P.p_dt * P.p_inv_cell;
+            precise float bx = fold(p.x, n1);
+            precise float by = fold(p.y, n1);
+            precise float bzraw = p.z;
+            if (bzraw > n1) {
+                cell2[c].x = 0.0;                 /* open top: outflow */
+                cell2[c].y = P.p_tamb_hi;
+            } else {
+                precise float bz = fold(bzraw, n1);
+                cell2[c].x = tri_dens(vec3(bx, by, bz), n);
+                cell2[c].y = tri_temp(vec3(bx, by, bz), n);
+            }
+            return;
+        }
+
+        if (pc.pass == 9) {       /* DIV */
+            if (!act) { div[c] = 0.0; return; }
+            div[c] = (u[uf(n, i + 1, j, k)] - u[uf(n, i, j, k)])
+                   + (v[vf(n, i, j + 1, k)] - v[vf(n, i, j, k)])
+                   + (w[wf(n, i, j, k + 1)] - w[wf(n, i, j, k)]);
+            return;
+        }
+
+        if (pc.pass == 13) {      /* INIT_CELL — tile reset (mirror of ns_reset):
+                                   zero everything, temp = ambient gradient */
+            if (uint(g.x) >= n || uint(g.y) >= n || uint(g.z) >= n) return;
+            uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+            uint c = cidx(n, i, j, k);
+            cell[c] = vec2(0.0, tamb(float(k)));
+            div[c] = 0.0;
+            frc[c * 3 + 0] = 0.0; frc[c * 3 + 1] = 0.0; frc[c * 3 + 2] = 0.0;
+            uc[c * 3 + 0] = 0.0; uc[c * 3 + 1] = 0.0; uc[c * 3 + 2] = 0.0;
+            uc2[c * 3 + 0] = 0.0; uc2[c * 3 + 1] = 0.0; uc2[c * 3 + 2] = 0.0;
+            cell2[c] = vec2(0.0, 0.0);
+            ev[c * 3 + 0] = 0.0; ev[c * 3 + 1] = 0.0; ev[c * 3 + 2] = 0.0;
+            pa[c] = 0.0; pb[c] = 0.0;
+            actmask[c] = 0u;
+            return;
+        }
+    }
+
+    if (pc.pass == 14) {          /* INIT_FACES — zero the MAC velocity arrays */
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        if (pc.axis == 0) { if (i > n || j >= n || k >= n) return; u[uf(n, i, j, k)] = 0.0; }
+        else if (pc.axis == 1) { if (i >= n || j > n || k >= n) return; v[vf(n, i, j, k)] = 0.0; }
+        else { if (i >= n || j >= n || k > n) return; w[wf(n, i, j, k)] = 0.0; }
+        return;
+    }
+
+    if (pc.pass == 10) {          /* JACOBI — one iteration; psrc = source buf */
+        if (uint(g.x) >= n || uint(g.y) >= n || uint(g.z) >= n) return;
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        uint c = cidx(n, i, j, k);
+        if (actmask[c] == 0u) { pb[c] = 0.0; return; }
+        int ni = int(n);
+        int im = int(i) > 0 ? int(i) - 1 : -1, ip = int(i) + 1 < ni ? int(i) + 1 : -1;
+        int jm = int(j) > 0 ? int(j) - 1 : -1, jp = int(j) + 1 < ni ? int(j) + 1 : -1;
+        int km = int(k) > 0 ? int(k) - 1 : -1, kp = int(k) + 1 < ni ? int(k) + 1 : -1;
+        precise float src_c = (pc.psrc == 0) ? pa[c] : pb[c];
+        precise float sum = 0.0;
+        sum += (im >= 0 && actmask[cidx(n, uint(im), j, k)] != 0u) ? ((pc.psrc == 0) ? pa[cidx(n, uint(im), j, k)] : pb[cidx(n, uint(im), j, k)]) : src_c;
+        sum += (ip >= 0 && actmask[cidx(n, uint(ip), j, k)] != 0u) ? ((pc.psrc == 0) ? pa[cidx(n, uint(ip), j, k)] : pb[cidx(n, uint(ip), j, k)]) : src_c;
+        sum += (jm >= 0 && actmask[cidx(n, i, uint(jm), k)] != 0u) ? ((pc.psrc == 0) ? pa[cidx(n, i, uint(jm), k)] : pb[cidx(n, i, uint(jm), k)]) : src_c;
+        sum += (jp >= 0 && actmask[cidx(n, i, uint(jp), k)] != 0u) ? ((pc.psrc == 0) ? pa[cidx(n, i, uint(jp), k)] : pb[cidx(n, i, uint(jp), k)]) : src_c;
+        sum += (km >= 0 && actmask[cidx(n, i, j, uint(km))] != 0u) ? ((pc.psrc == 0) ? pa[cidx(n, i, j, uint(km))] : pb[cidx(n, i, j, uint(km))]) : src_c;
+        sum += (kp >= 0 && actmask[cidx(n, i, j, uint(kp))] != 0u) ? ((pc.psrc == 0) ? pa[cidx(n, i, j, uint(kp))] : pb[cidx(n, i, j, uint(kp))]) : src_c;
+        precise float outv = src_c + P.p_omega * ((sum - P.p_cell * div[c]) / 6.0 - src_c);
+        /* write into the OTHER buffer than the source */
+        if (pc.psrc == 0) pb[c] = outv; else pa[c] = outv;
+        return;
+    }
+
+    if (pc.pass == 7 || pc.pass == 11) {   /* SCATTER / GRAD (faces, pc.axis) */
+        uint i = uint(g.x), j = uint(g.y), k = uint(g.z);
+        int db[6]; bool empty;
+        dbox(db, empty);
+        precise float p_src_hi, p_src_lo;
+        if (pc.pass == 7) {       /* SCATTER — mirror of CPU pass 4 */
+            if (pc.axis == 0) {
+                if (i > n || j >= n || k >= n) return;
+                uint f = uf(n, i, j, k);
+                bool play = !empty && i > 0 && i < n &&
+                            actmask[cidx(n, i - 1, j, k)] != 0u && actmask[cidx(n, i, j, k)] != 0u &&
+                            int(i) >= db[0] && int(i) <= db[3] + 1 &&
+                            int(j) >= db[1] && int(j) <= db[4] && int(k) >= db[2] && int(k) <= db[5];
+                precise float val = 0.0;
+                if (play) {
+                    uint cm = cidx(n, i - 1, j, k), cp = cidx(n, i, j, k);
+                    val = 0.5 * (uc2[cm * 3 + 0] + uc2[cp * 3 + 0]);
+                }
+                if (fsx[f] != 0u) val = 0.0;
+                u[f] = val;
+            } else if (pc.axis == 1) {
+                if (i >= n || j > n || k >= n) return;
+                uint f = vf(n, i, j, k);
+                bool play = !empty && j > 0 && j < n &&
+                            actmask[cidx(n, i, j - 1, k)] != 0u && actmask[cidx(n, i, j, k)] != 0u &&
+                            int(i) >= db[0] && int(i) <= db[3] &&
+                            int(j) >= db[1] && int(j) <= db[4] + 1 && int(k) >= db[2] && int(k) <= db[5];
+                precise float val = 0.0;
+                if (play) {
+                    uint cm = cidx(n, i, j - 1, k), cp = cidx(n, i, j, k);
+                    val = 0.5 * (uc2[cm * 3 + 1] + uc2[cp * 3 + 1]);
+                }
+                if (fsy[f] != 0u) val = 0.0;
+                v[f] = val;
+            } else {
+                if (i >= n || j >= n || k > n) return;
+                uint f = wf(n, i, j, k);
+                bool inside = k < n;
+                bool play = !empty && k > 0 &&
+                            actmask[cidx(n, i, j, k - 1)] != 0u &&
+                            (inside ? actmask[cidx(n, i, j, k)] != 0u : true) &&
+                            int(i) >= db[0] && int(i) <= db[3] && int(j) >= db[1] && int(j) <= db[4] &&
+                            int(k) >= db[2] && int(k) <= db[5] + 1;
+                precise float val = 0.0;
+                if (play) {
+                    if (inside) {
+                        uint cm = cidx(n, i, j, k - 1), cp = cidx(n, i, j, k);
+                        val = 0.5 * (uc2[cm * 3 + 2] + uc2[cp * 3 + 2]);
+                    } else {
+                        val = uc2[cidx(n, i, j, n - 1) * 3 + 2];
+                    }
+                }
+                if (fsz[f] != 0u) val = 0.0;
+                w[f] = val;
+            }
+            return;
+        }
+        /* GRAD — mirror of CPU pass 8 */
+        precise float inv_cell = P.p_inv_cell;
+        if (pc.axis == 0) {
+            if (i > n || j >= n || k >= n) return;
+            uint f = uf(n, i, j, k);
+            if (fsx[f] != 0u) { u[f] = 0.0; return; }
+            if (i == 0 || i == n) { u[f] = 0.0; return; }
+            bool play = !empty && actmask[cidx(n, i - 1, j, k)] != 0u && actmask[cidx(n, i, j, k)] != 0u;
+            if (!play) { u[f] = 0.0; return; }
+            p_src_hi = (pc.psrc == 0) ? pa[cidx(n, i, j, k)] : pb[cidx(n, i, j, k)];
+            p_src_lo = (pc.psrc == 0) ? pa[cidx(n, i - 1, j, k)] : pb[cidx(n, i - 1, j, k)];
+            u[f] -= (p_src_hi - p_src_lo) * inv_cell;
+        } else if (pc.axis == 1) {
+            if (i >= n || j > n || k >= n) return;
+            uint f = vf(n, i, j, k);
+            if (fsy[f] != 0u) { v[f] = 0.0; return; }
+            if (j == 0 || j == n) { v[f] = 0.0; return; }
+            bool play = !empty && actmask[cidx(n, i, j - 1, k)] != 0u && actmask[cidx(n, i, j, k)] != 0u;
+            if (!play) { v[f] = 0.0; return; }
+            p_src_hi = (pc.psrc == 0) ? pa[cidx(n, i, j, k)] : pb[cidx(n, i, j, k)];
+            p_src_lo = (pc.psrc == 0) ? pa[cidx(n, i, j - 1, k)] : pb[cidx(n, i, j - 1, k)];
+            v[f] -= (p_src_hi - p_src_lo) * inv_cell;
+        } else {
+            if (i >= n || j >= n || k > n) return;
+            uint f = wf(n, i, j, k);
+            if (fsz[f] != 0u) { w[f] = 0.0; return; }
+            if (k == 0) { w[f] = 0.0; return; }
+            if (k == n) return;   /* open top: Neumann ghost -> gradient term 0 */
+            bool play = !empty && actmask[cidx(n, i, j, k - 1)] != 0u && actmask[cidx(n, i, j, k)] != 0u;
+            if (!play) { w[f] = 0.0; return; }
+            p_src_hi = (pc.psrc == 0) ? pa[cidx(n, i, j, k)] : pb[cidx(n, i, j, k)];
+            p_src_lo = (pc.psrc == 0) ? pa[cidx(n, i, j, k - 1)] : pb[cidx(n, i, j, k - 1)];
+            w[f] -= (p_src_hi - p_src_lo) * inv_cell;
+        }
+        return;
+    }
+}

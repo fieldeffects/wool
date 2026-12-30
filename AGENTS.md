@@ -167,17 +167,22 @@ src/wmesh.h        WVertex (64 B, loom's SNVertex layout) + WMesh
 src/wfield.h       dense SDF tile: noise, terrain, brushes, exact EDT SDF,
                    snets extraction (one mesh), .plane stack IO, .manifold prop IO
 src/effect.h       curves + the 4 layers + play state + s7 export/import (version 1)
-src/smoke.h        noise volume (.plane stack) + density tile + advection + CPU raymarch
+src/smoke.h        noise volume (.plane stack) + v2 MAC-grid NS solver (CPU) +
+                   density tile + CPU raymarch; FP_CONTRACT OFF (GPU parity contract)
+src/nsgpu.h        v2 NS solver on GPU compute (headless device or renderer's),
+                   deferred step recording into the frame cmd buffer
 src/viewport.h     ST_VIEWPORT plugin: bg/grid/markers + sw overlay hook
 src/curveview.h    ST_CURVE plugin: the curve editor widget
 src/preview_sw.h  software raster + blast builder + spark billboards (headless/fallback)
 src/preview_gpu.h  Vulkan preview (loom's mesh pipeline pattern + effects passes)
 src/wool.h         app state, s7 UI build, scene build, rack polling, events
-src/wool_app.h     wool_run (SDL3 loop) + wool_headless (checks + PPM)
+src/wool_app.h     wool_run (SDL3 loop) + wool_headless (checks + PPMs + WOOL_SIM_GPU parity)
 src/*.scm          UI declared in s7: common/palette/tuning + one module per panel + init
 shaders/           layer/line (field backend) + mesh/shadow/overlay + spark/smoke (effects)
+                   + ns.comp (v2 solver, one pass per push constant, precise/NoContraction)
 tests/test_wool.c  wool-tests: effect round-trip, curve determinism, smoke
-                   advection sanity, .plane noise load, field stack, prop IO
+                   advection sanity, .plane noise load, field stack, prop IO,
+                   v2 NS suite (projection residual, solids invariants, parity, modes)
 utility/make_prop.c  authors assets/prop/crystal.manifold (self-validating)
 ```
 
@@ -232,9 +237,16 @@ run `make_prop` once to author `assets/prop/crystal.manifold`.
 
 ## 5. Open decisions (state assumptions, don't guess silently)
 
-- Smoke grid resolution and raymarch step count vs. frame budget — **measure
-  first** (`[perf]` lines: `smoke_step`, `sw_smoke_raymarch`), then pick;
-  defaults 64³ / 32 steps are the starting hypothesis.
+- Smoke grid resolution and raymarch step count vs. frame budget — **measured
+  in v2** (docs/perf-v2.md): 64³ GPU step 1.7–1.8 ms ≤ 3 ms at 30 Hz
+  (`[perf] smoke_gpu_step`), raymarch steps 32 unchanged; 96³ is 5.3 ms
+  (over budget, stated) and the vortex ring reads at both resolutions, so
+  64³ stays the default and 96³ is a documented user option. Jacobi default
+  is 60 iterations (residual < 1e-3 pinned there; sweep in docs/perf-v2.md).
+- GPU↔CPU parity: bitwise is the contract; on Arc B580/Mesa it is not
+  reachable (driver OpFDiv/OpSqrt ulps — contraction is off on both sides:
+  CPU `FP_CONTRACT OFF`, GPU `precise`/NoContraction), so the headless test
+  pins the stated tolerance ≤ 1e-4 over 20 steps (measured 4.2e-6).
 - Whether sparks get a light contribution in loom's 4-point-light budget or
   stay purely emissive in the overlay — currently purely emissive.
 - Emissive material representation in loom's PBR-lite table — wool uses an
