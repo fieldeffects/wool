@@ -107,6 +107,7 @@
 (define wool-sm-grid-uid    sm-grid-uid)
 (define wool-sm-steps-uid   sm-steps-uid)
 (define wool-sm-seed-uid   sm-seed-uid)
+(define wool-sm-scale-uid   sm-scale-uid)
 (define wool-sm-r-uid      sm-r-uid)
 (define wool-sm-g-uid      sm-g-uid)
 (define wool-sm-b-uid      sm-b-uid)

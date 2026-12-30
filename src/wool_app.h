@@ -188,6 +188,16 @@ static inline int wool_run(uint32_t w, uint32_t h) {
             const char* qa = getenv("WOOL_TEST_QUIT_AT");
             if (qa && frame_no == atoi(qa)) ed.quit = true;
         }
+        {
+            /* WOOL_RESIZE_AT=<frame>:<WxH> — test hook: resize the window at a frame */
+            const char* ra = getenv("WOOL_RESIZE_AT");
+            if (ra) {
+                int fr = 0, rw = 0, rh = 0;
+                if (sscanf(ra, "%d:%dx%d", &fr, &rw, &rh) == 3 && frame_no == fr && rw > 0 && rh > 0) {
+                    ed.pending_w = (uint32_t)rw; ed.pending_h = (uint32_t)rh;
+                }
+            }
+        }
         if (frame_no == 5) {
             const char* ta = getenv("WOOL_TRIGGER_AT");
             if (ta) {
@@ -475,7 +485,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     effect_defaults(&ed.fx);
     {   /* WOOL_LOAD=<path> renders a saved effect table instead of the defaults */
         const char* env = getenv("WOOL_LOAD");
-        if (env && env[0]) wool_fx_load(&ed, env);
+        if (env && env[0]) { wool_fx_load(&ed, env); WOOL_ERR("[headless] %s -> smoke.scale=%.3f\n", env, ed.fx.smoke.scale); }
     }
     /* WOOL_HEADLESS_FULLFX=1 keeps the full nuke lifetimes (for late-frame
      * captures); the default run clamps them so the expire + smoke-fade

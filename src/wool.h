@@ -187,7 +187,7 @@ typedef struct {
     Entity* lt_cr_curve, *lt_cg_curve, *lt_cb_curve;   /* light colour ramp */
     Entity* bl_en, *bl_rad_curve, *bl_rise_curve, *bl_noise, *bl_seed, *bl_stretch, *bl_r, *bl_g, *bl_b, *bl_life;
     Entity* sp_en, *sp_count, *sp_life, *sp_spd_curve, *sp_grav, *sp_size, *sp_seed, *sp_r, *sp_g, *sp_b;
-    Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
+    Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_scale, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
     bool trig_was, regen_was, save_was, load_was, play_was;
     float tl_last, tl_pushed;     /* timeline scrub bookkeeping (T slider) */
 
@@ -225,6 +225,7 @@ typedef struct {
 
     /* software path scratch */
     float* zbuf;
+    size_t zbuf_cap;         /* allocated floats; grows on window resize */
 
 #if defined(WOOL_RENDERER_VULKAN)
     PreviewGpu gpu;
@@ -647,6 +648,7 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sm_buoy, "wool-sm-buoy-uid");
     WOOL_ENT(ed->sm_diss, "wool-sm-diss-uid");
     WOOL_ENT(ed->sm_exp, "wool-sm-exp-uid");
+    WOOL_ENT(ed->sm_scale, "wool-sm-scale-uid");
     WOOL_ENT(ed->sm_grid, "wool-sm-grid-uid");
     WOOL_ENT(ed->sm_steps, "wool-sm-steps-uid");
     WOOL_ENT(ed->sm_seed, "wool-sm-seed-uid");
@@ -777,7 +779,10 @@ static inline float wool_fx_maxlife(const Wool* restrict ed) {
 static inline void wool_inst_smoke_reset(Wool* restrict ed, FxInst* restrict in,
                                           float x, float y, float z) {
     const uint32_t gn = ed->fx.smoke.grid < 32 ? 32 : (ed->fx.smoke.grid > 96 ? 96 : ed->fx.smoke.grid);
-    const float half = 8.0f + ed->fx.smoke.expansion * ed->fx.smoke.lifetime + 4.0f;
+    /* SIZE scales the whole cloud: the tile box grows with it, so the
+     * tile-relative sim below scales the visible cloud proportionally */
+    const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
+    const float half = (8.0f + ed->fx.smoke.expansion * ed->fx.smoke.lifetime + 4.0f) * sc;
     const float bmin[3] = { x - half, y - half, z - half * 0.6f };
     const float bmax[3] = { x + half, y + half, z + half * 1.6f };
     SmokeTile* s = &in->smoke;
@@ -948,9 +953,10 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
                  * column: the "doubling". The stem comes from buoyancy. */
                 const float org[3] = { in->view.ox, in->view.oy,
                                        in->view.oz + 0.5f };
-                const float er = 0.8f + br * 0.10f;   /* NARROW stem injection */
+                const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
+                const float er = (0.8f + br * 0.10f) * sc;   /* NARROW stem injection, SIZE-scaled */
                 if (rate > 0.0f)
-                    smoke_inject(&in->smoke, org, er, rate, dt, 1.5f);   /* gentle initial puff; buoyancy owns the rise */
+                    smoke_inject(&in->smoke, org, er, rate * sc * sc * sc, dt, 1.5f);   /* puff; rate^3 keeps per-cell density as the cloud grows */
                 smoke_step(&in->smoke, &ed->fx.smoke, dt, &ed->noise);
                 in->smoke_alive = true;
                 WOOL_ZONE_END();
@@ -989,8 +995,16 @@ static inline void wool_sw_overlay(Frame* restrict layer, const ltrb32u* restric
     if (!ed || !ed->viewport) return;
     WoolCam cam;
     wool_cam_from_trig(&cam, vt, layer->width, layer->height);
-    if (!ed->zbuf)
-        ed->zbuf = (float*)malloc((size_t)layer->width * layer->height * sizeof(float));
+    /* the layer size changes on window resize — grow the zbuf with it
+     * (it was allocated once before, which is what crashed on resize) */
+    {
+        const size_t need = (size_t)layer->width * layer->height;
+        if (ed->zbuf_cap < need) {
+            free(ed->zbuf);
+            ed->zbuf = (float*)malloc(need * sizeof(float));
+            ed->zbuf_cap = need;
+        }
+    }
     /* world first (fills the z-buffer), then sparks + smoke per instance, and
      * the BLAST meshes LAST — the fireball is the topmost emitter, not buried
      * under the sparks/smoke (still depth-tested against the terrain) */
@@ -1114,7 +1128,8 @@ static inline void wool_seek(Wool* restrict ed, float t) {
                 if (rate > 0.0f) {
                     const float org[3] = { in->view.ox, in->view.oy,
                                            in->view.oz + 0.5f };   /* fixed base, same as the live step */
-                    smoke_inject(&in->smoke, org, 0.8f + br * 0.10f, rate, sdt, 1.5f);
+                    const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
+                    smoke_inject(&in->smoke, org, (0.8f + br * 0.10f) * sc, rate * sc * sc * sc, sdt, 1.5f);
                 }
                 smoke_step(&in->smoke, &ed->fx.smoke, sdt, &ed->noise);
             }
@@ -1183,6 +1198,7 @@ static inline void wool_fx_push_widgets(Wool* restrict ed) {
     WOOL_SET(ed->sm_buoy, ed->fx.smoke.buoyancy);
     WOOL_SET(ed->sm_diss, ed->fx.smoke.dissipation);
     WOOL_SET(ed->sm_exp, ed->fx.smoke.expansion);
+    WOOL_SET(ed->sm_scale, ed->fx.smoke.scale);
     WOOL_SET(ed->sm_grid, (float)ed->fx.smoke.grid);
     WOOL_SET(ed->sm_steps, (float)ed->fx.smoke.steps);
     WOOL_SET(ed->sm_seed, (float)ed->fx.smoke.seed);
@@ -1325,6 +1341,7 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->sm_buoy) fx->smoke.buoyancy = wool_slider_val(ed->sm_buoy);
     if (ed->sm_diss) fx->smoke.dissipation = wool_slider_val(ed->sm_diss);
     if (ed->sm_exp) fx->smoke.expansion = wool_slider_val(ed->sm_exp);
+    if (ed->sm_scale) fx->smoke.scale = fmaxf(0.05f, wool_slider_val(ed->sm_scale));
     if (ed->sm_grid) fx->smoke.grid = (uint32_t)wool_slider_val(ed->sm_grid);
     if (ed->sm_steps) fx->smoke.steps = (uint32_t)wool_slider_val(ed->sm_steps);
     if (ed->sm_seed) fx->smoke.seed = (uint32_t)wool_slider_val(ed->sm_seed);

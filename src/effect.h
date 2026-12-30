@@ -151,6 +151,7 @@ typedef struct {
     float    buoyancy;    ///< upward acceleration per unit density
     float    dissipation; ///< per-second fractional mass loss
     float    expansion;   ///< grid growth factor per second
+    float    scale;         ///< whole-cloud size multiplier (tile size + injection radius)
     uint32_t grid;        ///< density grid resolution (n^3), 32..96
     uint32_t steps;       ///< raymarch step count (bounded)
     uint32_t seed;        ///< noise volume seed
@@ -230,6 +231,7 @@ static inline void effect_defaults(Effect* e) {
     e->smoke.buoyancy = 0.0f;
     e->smoke.dissipation = 0.0f;
     e->smoke.expansion = 0.0f;
+    e->smoke.scale = 1.0f;
     e->smoke.grid = 64;
     e->smoke.steps = 32;
     e->smoke.seed = 4242u;
@@ -278,8 +280,8 @@ static inline bool effect_save(const Effect* e, const char* path) {
     fprintf(f, " (smoke (enabled %d) (lifetime %.9g)",
             e->smoke.enabled ? 1 : 0, (double)e->smoke.lifetime);
     fx_write_curve(f, "emission", &e->smoke.emission);
-    fprintf(f, " (buoyancy %.9g) (dissipation %.9g) (expansion %.9g) (grid %u) (steps %u) (seed %u) (color %.9g %.9g %.9g)))\n",
-            (double)e->smoke.buoyancy, (double)e->smoke.dissipation, (double)e->smoke.expansion,
+    fprintf(f, " (buoyancy %.9g) (dissipation %.9g) (expansion %.9g) (scale %.9g) (grid %u) (steps %u) (seed %u) (color %.9g %.9g %.9g)))\n",
+            (double)e->smoke.buoyancy, (double)e->smoke.dissipation, (double)e->smoke.expansion, (double)e->smoke.scale,
             e->smoke.grid, e->smoke.steps, e->smoke.seed,
             (double)e->smoke.r, (double)e->smoke.g, (double)e->smoke.b);
     fclose(f);
@@ -425,6 +427,7 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->smoke.buoyancy    = fx_real(s7, K, "buoyancy", e->smoke.buoyancy);
         e->smoke.dissipation = fx_real(s7, K, "dissipation", e->smoke.dissipation);
         e->smoke.expansion   = fx_real(s7, K, "expansion", e->smoke.expansion);
+        e->smoke.scale       = fx_real(s7, K, "scale", e->smoke.scale);
         e->smoke.grid        = (uint32_t)fx_int(s7, K, "grid", e->smoke.grid);
         e->smoke.steps       = (uint32_t)fx_int(s7, K, "steps", e->smoke.steps);
         e->smoke.seed        = (uint32_t)fx_int(s7, K, "seed", e->smoke.seed);

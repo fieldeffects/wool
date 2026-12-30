@@ -299,6 +299,10 @@ static inline void smoke_step(SmokeTile* restrict s, const FxSmoke* fx, float dt
     const float span_y = s->bmax[1] - s->bmin[1];
     const float inv_span_x = span_x > 1e-9f ? 1.0f / span_x : 0.0f;
     const float inv_span_y = span_y > 1e-9f ? 1.0f / span_y : 0.0f;
+    /* SIZE (0 in memset structs means 1): the tile box is scaled by it, so the
+     * tile-relative forces below scale the whole cloud proportionally */
+    const float sc = fx->scale > 1e-6f ? fx->scale : 1.0f;
+    (void)sc;
     /* world position of cell (x,y,z) */
     #define WPOS(x, y, z, w) do { \
         (w)[0] = s->bmin[0] + ((float)(x) + 0.5f) * cell; \

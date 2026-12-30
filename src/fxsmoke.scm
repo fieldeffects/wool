@@ -1,9 +1,9 @@
 #|
  | src/fxsmoke.scm — the SMOKE layer group: the volumetric layer (sanctioned
  | effects-overlay carve-out, see AGENTS.md). Row map: 0 group label, 1 EN, 2
- | LIFE, 3..5 EMISSION curve, 6 BUOY, 7 DISS, 8 EXPAND, 9 GRID, 10 STEPS, 11
- | SEED, 12..14 R/G/B.
- | GRID/STEPS are amounts (resolution, step count) -> ribbon sliders.
+ | LIFE, 3..5 EMISSION curve, 6 BUOY, 7 DISS, 8 EXPAND, 9 SIZE, 10 GRID, 11
+ | STEPS, 12 SEED, 13..15 R/G/B.
+ | GRID/STEPS/SIZE are amounts (resolution, step count, cloud scale) -> ribbon.
  |#
 (define smoke-id       (encode-uid mt-smoke 0 pt-node 0))
 (define sm-title-uid   (encode-uid mt-smoke 0 pt-text 1))
@@ -31,9 +31,11 @@
 (define sm-r-label-uid (encode-uid mt-smoke 0 pt-text 11))
 (define sm-g-label-uid (encode-uid mt-smoke 0 pt-text 12))
 (define sm-b-label-uid (encode-uid mt-smoke 0 pt-text 13))
+(define sm-scale-uid (encode-uid mt-smoke 0 pt-control 13))
+(define sm-scale-label-uid (encode-uid mt-smoke 0 pt-text 14))
 
 (define smoke-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define smoke-height (+ (ui-row 15) ui-row-h ui-pad))
+(define smoke-height (+ (ui-row 16) ui-row-h ui-pad))
 (define smoke-anchors ANCHOR_NONE)
 
 (define (smoke-descriptor)
@@ -53,16 +55,19 @@
                        ui-slider-w 0.35 0 2 0.05 0.01)
       (ui-label-slider smoke-id sm-exp-label-uid sm-exp-uid "EXPAND" (ui-row 8)
                        ui-slider-w 0.5 0 2 0.1 0.02)
+      ;; SIZE is an amount (whole-cloud scale) -> ribbon
+      (ui-ribbon-label-slider smoke-id sm-scale-label-uid sm-scale-uid "SIZE" (ui-row 9)
+                       ui-slider-w 1.0 0.25 4 0.25 0.01)
       ;; GRID (density resolution) and STEPS (raymarch steps) are amounts -> ribbon
-      (ui-ribbon-label-slider smoke-id sm-grid-label-uid sm-grid-uid "GRID" (ui-row 9)
+      (ui-ribbon-label-slider smoke-id sm-grid-label-uid sm-grid-uid "GRID" (ui-row 10)
                        ui-slider-w 64 32 96 16 0)
-      (ui-ribbon-label-slider smoke-id sm-steps-label-uid sm-steps-uid "STEPS" (ui-row 10)
+      (ui-ribbon-label-slider smoke-id sm-steps-label-uid sm-steps-uid "STEPS" (ui-row 11)
                        ui-slider-w 32 8 64 8 0)
-      (ui-label-slider smoke-id sm-seed-label-uid sm-seed-uid "SEED" (ui-row 11)
+      (ui-label-slider smoke-id sm-seed-label-uid sm-seed-uid "SEED" (ui-row 12)
                        ui-slider-w 4242 1 9999999 1 0)
-      (ui-label-slider smoke-id sm-r-label-uid sm-r-uid "R" (ui-row 12)
+      (ui-label-slider smoke-id sm-r-label-uid sm-r-uid "R" (ui-row 13)
                        ui-slider-w 0.25 0 1 0.05 0.01)
-      (ui-label-slider smoke-id sm-g-label-uid sm-g-uid "G" (ui-row 13)
+      (ui-label-slider smoke-id sm-g-label-uid sm-g-uid "G" (ui-row 14)
                        ui-slider-w 0.24 0 1 0.05 0.01)
-      (ui-label-slider smoke-id sm-b-label-uid sm-b-uid "B" (ui-row 14)
+      (ui-label-slider smoke-id sm-b-label-uid sm-b-uid "B" (ui-row 15)
                        ui-slider-w 0.26 0 1 0.05 0.01))))

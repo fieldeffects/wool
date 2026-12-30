@@ -59,7 +59,7 @@ static void test_effect_roundtrip(void) {
       wcurve_init(&a.blast.rise, 3, tv); }
     a.sparks.count = 321; a.sparks.gravity = 12.5f; a.sparks.size = 0.77f;
     a.smoke.grid = 48; a.smoke.steps = 24; a.smoke.dissipation = 0.77f;
-    a.smoke.buoyancy = 3.3f; a.smoke.expansion = 0.9f;
+    a.smoke.buoyancy = 3.3f; a.smoke.expansion = 0.9f; a.smoke.scale = 2.5f;
     { const float tv[] = { 0.1f, 0.5f, 0.5f, 1.0f };
       wcurve_init(&a.smoke.emission, 2, tv); }
     snprintf(a.name, sizeof a.name, "test_roundtrip");

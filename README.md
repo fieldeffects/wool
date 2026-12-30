@@ -86,7 +86,7 @@ Each authored effect saves as **one s7 file** (`<exe>/effects/<name>.scm`):
  (sparks (enabled 1) (lifetime 1.5) (count 220) (speed ((0 14) (1 6)))
          (gravity 9) (size 0.35) (seed 777) (color 1.0 0.7 0.3))
  (smoke (enabled 1) (lifetime 3) (emission ((0 1) (0.3 0.6) (1 0)))
-        (buoyancy 2.2) (dissipation 0.35) (expansion 0.5)
+        (buoyancy 2.2) (dissipation 0.35) (expansion 0.5) (scale 1)
         (grid 64) (steps 32) (seed 4242) (color 0.25 0.24 0.26)))
 ```
 
