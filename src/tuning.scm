@@ -34,7 +34,7 @@
                              ; panel's TERRAIN checkbox mirrors this at startup
 
 ;; Default effect table (save/load target directory is <exe>/effects/).
-(define wool-effect-name "explosion_corrosive")
+(define wool-effect-name "nuke")   ; the default effect loaded on start
 
 ;; Material table: (id red green blue roughness metallic emissive).
 ;; roughness 0 = mirror-sharp specular, 1 = diffuse-only.

@@ -280,6 +280,15 @@ static inline void smoke_step(SmokeTile* restrict s, const FxSmoke* fx, float dt
     float* nv3 = (float*)malloc(n3 * 3 * sizeof(float));
     const float cell = (s->bmax[0] - s->bmin[0]) / (float)n;   /* world units per cell */
     const float inv_cell = cell > 1e-9f ? 1.0f / cell : 1.0f;
+    const float span_z = s->bmax[2] - s->bmin[2];
+    const float inv_span_z = span_z > 1e-9f ? 1.0f / span_z : 0.0f;
+    /* stem axis = tile centre in x/y (the tile is centred on the trigger point) */
+    const float cx = 0.5f * (s->bmin[0] + s->bmax[0]);
+    const float cy = 0.5f * (s->bmin[1] + s->bmax[1]);
+    const float span_x = s->bmax[0] - s->bmin[0];
+    const float span_y = s->bmax[1] - s->bmin[1];
+    const float inv_span_x = span_x > 1e-9f ? 1.0f / span_x : 0.0f;
+    const float inv_span_y = span_y > 1e-9f ? 1.0f / span_y : 0.0f;
     /* world position of cell (x,y,z) */
     #define WPOS(x, y, z, w) do { \
         (w)[0] = s->bmin[0] + ((float)(x) + 0.5f) * cell; \
@@ -292,11 +301,25 @@ static inline void smoke_step(SmokeTile* restrict s, const FxSmoke* fx, float dt
                 const uint32_t i = smoke_idx(s, x, y, z);
                 float* v = &s->vel[i * 3];
                 const float dens = s->density[i];
-                /* forces: buoyancy up (+z), plus curl from the noise volume */
-                v[2] += fx->buoyancy * dens * dt;
+                float w[3];
+                WPOS(x, y, z, w);
+                /* forces: buoyancy up (+z) with a HEIGHT FALLOFF — the column
+                 * decelerates aloft and piles into the mushroom cap instead of
+                 * rocketing out of the tile; plus curl from the noise volume */
+                const float hz = (w[2] - s->bmin[2]) * inv_span_z;
+                /* saturating density -> force: keeps velocities bounded so the
+                 * semi-Lagrangian backtrace does not smear the column */
+                const float dens_eff = dens / (1.0f + dens);
+                /* buoyancy with a QUADRATIC height falloff: the column rises
+                 * freely at the base, decelerates hard aloft (mushroom cap) */
+                const float lift = fmaxf(0.0f, 1.0f - hz);
+                v[2] += fx->buoyancy * dens_eff * dt * lift * lift;
+                /* cap spread: aloft (hz^2) the column is pushed horizontally
+                 * away from the stem axis, so the top billows into the cap */
+                const float cap = hz * hz;
+                v[0] += fx->buoyancy * 1.0f * dens_eff * dt * cap * (w[0] - cx) * inv_span_x * 2.0f;
+                v[1] += fx->buoyancy * 1.0f * dens_eff * dt * cap * (w[1] - cy) * inv_span_y * 2.0f;
                 if (nv) {
-                    float w[3];
-                    WPOS(x, y, z, w);
                     float l[3];
                     smoke_world_to_local(s, w, l);
                     const float e = 1.0f / (float)n;
@@ -307,7 +330,7 @@ static inline void smoke_step(SmokeTile* restrict s, const FxSmoke* fx, float dt
                     const float gz = noisevol_sample(nv, l[0], l[1], l[2] + e)
                                    - noisevol_sample(nv, l[0], l[1], l[2] - e);
                     /* curl ≈ perpendicular-ish stir, scaled to world units */
-                    const float ca = 6.0f * inv_cell * dt;
+                    const float ca = 4.5f * inv_cell * dt;   /* curl stir (kept low so the stem stays narrow) */
                     v[0] += (gy * 0.7f) * ca;
                     v[1] += (-gx * 0.7f) * ca;
                     v[2] += (gx * 0.3f - gy * 0.3f) * ca;
@@ -358,14 +381,16 @@ static inline void smoke_step(SmokeTile* restrict s, const FxSmoke* fx, float dt
                     nv3[i * 3 + c] = c0 + (c1 - c0) * az;
                 }
             }
-    /* dissipation + commit */
+    /* dissipation + commit (with mild velocity drag so the initial injection
+     * puff dies out and buoyancy owns the column's rise) */
     const float keep = fmaxf(0.0f, 1.0f - fx->dissipation * dt);
+    const float drag = fmaxf(0.0f, 1.0f - 0.5f * dt);
     ++s->rev;
     for (size_t i = 0; i < n3; ++i) {
         s->density[i] = nd[i] * keep;
-        s->vel[i * 3 + 0] = nv3[i * 3 + 0];
-        s->vel[i * 3 + 1] = nv3[i * 3 + 1];
-        s->vel[i * 3 + 2] = nv3[i * 3 + 2];
+        s->vel[i * 3 + 0] = nv3[i * 3 + 0] * drag;
+        s->vel[i * 3 + 1] = nv3[i * 3 + 1] * drag;
+        s->vel[i * 3 + 2] = nv3[i * 3 + 2] * drag;
     }
     free(nd);
     free(nv3);

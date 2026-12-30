@@ -1,8 +1,10 @@
 #|
  | src/scene.scm — the SCENE panel: preview-scene seed + REGEN, the TRIGGER
  | button (plays the authored effect at the centre of the scene), the TERRAIN
- | on/off toggle and SAVE / LOAD of the s7 effect table.
- | Row map: 0 title, 1 SEED, 2 REGEN + TRIGGER, 3 SAVE + LOAD, 4 TERRAIN, 5 name.
+ | on/off toggle, SAVE / LOAD of the s7 effect table, and the TIMELINE:
+ | PLAY/PAUSE + LOOP + a T scrub slider (a position -> ribbon style).
+ | Row map: 0 title, 1 SEED, 2 REGEN + TRIGGER, 3 SAVE + LOAD, 4 TERRAIN,
+ | 5 name, 6 PLAY + LOOP, 7 T.
  |#
 (define scene-id        (encode-uid mt-scene 0 pt-node 0))
 (define sc-title-uid   (encode-uid mt-scene 0 pt-text 1))
@@ -19,9 +21,15 @@
 (define sc-terrain-uid (encode-uid mt-scene 0 pt-control 6))
 (define sc-terrain-label-uid (encode-uid mt-scene 0 pt-text 8))
 (define sc-name-uid    (encode-uid mt-scene 0 pt-text 7))
+(define sc-play-uid    (encode-uid mt-scene 0 pt-control 7))
+(define sc-play-cap-uid (encode-uid mt-scene 0 pt-text 9))
+(define sc-loop-uid   (encode-uid mt-scene 0 pt-control 8))
+(define sc-loop-label-uid (encode-uid mt-scene 0 pt-text 10))
+(define sc-time-uid   (encode-uid mt-scene 0 pt-control 9))
+(define sc-time-label-uid (encode-uid mt-scene 0 pt-text 11))
 
 (define scene-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define scene-height (+ (ui-row 5) ui-row-h ui-pad))
+(define scene-height (+ (ui-row 8) ui-row-h ui-pad))
 (define scene-anchors ANCHOR_NONE)
 
 (define sc-title-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w))
@@ -46,4 +54,10 @@
       ;; wool-terrain-on from tuning.scm, which is 0 = off)
       (ui-toggle-label scene-id sc-terrain-uid sc-terrain-label-uid "TERRAIN"
                        ui-pad (ui-row 4) wool-terrain-on)
-      (list (ui-text scene-id sc-name-uid "" ui-pad (ui-row 5) sc-title-w)))))
+      (list (ui-text scene-id sc-name-uid "" ui-pad (ui-row 5) sc-title-w))
+      ;; timeline: PLAY/PAUSE + LOOP on row 6, the T scrub slider on row 7
+      (ui-button scene-id sc-play-uid sc-play-cap-uid "PLAY" sc-b0-x (ui-row 6) sc-btn-w)
+      (ui-toggle-label scene-id sc-loop-uid sc-loop-label-uid "LOOP" sc-b1-x (ui-row 6) 0)
+      ;; T is a POSITION (effect time) -> ribbon style
+      (ui-ribbon-label-slider scene-id sc-time-label-uid sc-time-uid "T" (ui-row 7)
+                       ui-slider-w 0 0 60 0.5 0.1))))

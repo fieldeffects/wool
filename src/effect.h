@@ -102,7 +102,10 @@ static inline float wcurve_peak(const WCurve* restrict c) {
 typedef struct {
     bool   enabled;
     float  lifetime;      ///< seconds
-    float  r, g, b;       ///< colour
+    float  r, g, b;       ///< base colour
+    WCurve cr, cg, cb;     ///< colour ramp: per-channel multiplier over
+                           ///< normalised lifetime (default flat 1.0 = base colour;
+                           ///< a nuke flash ramps white -> orange -> dark red)
     WCurve intensity;     ///< over normalised lifetime (absolute intensity)
     float  radius;        ///< attenuation radius (world units)
     float  ox, oy, oz;    ///< position offset from the hit point
@@ -114,6 +117,8 @@ typedef struct {
     bool     enabled;
     float    lifetime;
     WCurve   radius;       ///< world radius over normalised lifetime
+    WCurve   rise;         ///< world z-offset over normalised lifetime
+                           ///< (fireball/mushroom stem rises; default flat 0)
     float    noise_amp;   ///< displacement amplitude (cells)
     uint32_t noise_seed;
     float    stretch;     ///< vertical (z) stretch
@@ -162,52 +167,69 @@ typedef struct {
     FxSmoke  smoke;
 } Effect;
 
-/** @brief Live playback state (one trigger). */
+/** @brief Live playback state (one trigger). paused/loop/has_origin are
+ *         host-side preview instruments (timeline), never exported. */
 typedef struct {
     bool  active;
+    bool  paused;         ///< timeline PLAY/PAUSE
+    bool  loop;           ///< timeline LOOP: wrap t to 0 at the end
+    bool  has_origin;     ///< ox/oy/oz hold a real trigger point
     float t;              ///< seconds since trigger
     float ox, oy, oz;   ///< world origin (the picked surface point)
 } EffectPlay;
 
+/** @brief The default effect loaded on start ("nuke") — exactly the tuning of
+ *         the saved effects/nuke.scm, so a fresh start matches the last SAVE.
+ *         (If you retune in the app, SAVE again and copy the file here.) */
 static inline void effect_defaults(Effect* e) {
     memset(e, 0, sizeof *e);
     e->version = WOOL_EFFECT_VERSION;
-    snprintf(e->name, sizeof e->name, "explosion_corrosive");
+    snprintf(e->name, sizeof e->name, "nuke");
     /* light */
     e->light.enabled = true;
-    e->light.lifetime = 1.2f;
+    e->light.lifetime = 0.3f;
     e->light.r = 1.0f; e->light.g = 0.55f; e->light.b = 0.2f;
-    { const float tv[] = { 0.0f, 9.0f, 0.15f, 4.0f, 1.0f, 0.0f };
-      wcurve_init(&e->light.intensity, 3, tv); }
+    { const float tv[] = { 0.0f, 1.0f, 0.05f, 1.0f, 0.3f, 0.95f, 1.0f, 0.55f };
+      wcurve_init(&e->light.cr, 4, tv); }
+    { const float tv[] = { 0.0f, 1.0f, 0.05f, 1.0f, 0.3f, 0.70f, 1.0f, 0.18f };
+      wcurve_init(&e->light.cg, 4, tv); }
+    { const float tv[] = { 0.0f, 1.0f, 0.05f, 0.90f, 0.3f, 0.25f, 1.0f, 0.03f };
+      wcurve_init(&e->light.cb, 4, tv); }
+    { const float tv[] = { 0.0f, 16.0f, 0.02f, 16.0f, 0.1f, 8.0f,
+                           0.275303632f, 3.0967741f, 1.0f, 0.0f };
+      wcurve_init(&e->light.intensity, 5, tv); }
     e->light.radius = 10.0f;
     e->light.ox = 0.0f; e->light.oy = 0.0f; e->light.oz = 1.5f;
     /* blast */
     e->blast.enabled = true;
-    e->blast.lifetime = 0.8f;
-    { const float tv[] = { 0.0f, 0.5f, 0.12f, 7.0f, 0.5f, 2.0f, 1.0f, 0.0f };
+    e->blast.lifetime = 0.3f;
+    { const float tv[] = { 0.0f, 4.25806427f, 0.0769230798f, 5.41935444f,
+                           0.178137645f, 1.54838705f, 1.0f, 0.0f };
       wcurve_init(&e->blast.radius, 4, tv); }
+    { const float tv[] = { 0.0f, 0.0f, 0.291497976f, -5.0f, 1.0f, -5.0f };
+      wcurve_init(&e->blast.rise, 3, tv); }
     e->blast.noise_amp = 0.6f;
-    e->blast.noise_seed = 20260101u;
+    e->blast.noise_seed = 9999999u;
     e->blast.stretch = 1.8f;
     e->blast.r = 1.0f; e->blast.g = 0.8f; e->blast.b = 0.4f;
     /* sparks */
     e->sparks.enabled = true;
-    e->sparks.lifetime = 1.5f;
+    e->sparks.lifetime = 0.7f;
     e->sparks.count = 220;
-    { const float tv[] = { 0.0f, 14.0f, 1.0f, 6.0f };
+    { const float tv[] = { 0.0f, 22.0f, 0.700404882f, 24.0f };
       wcurve_init(&e->sparks.speed, 2, tv); }
-    e->sparks.gravity = 9.0f;
-    e->sparks.size = 0.35f;
+    e->sparks.gravity = 30.0f;
+    e->sparks.size = 0.05f;
     e->sparks.seed = 777u;
     e->sparks.r = 1.0f; e->sparks.g = 0.7f; e->sparks.b = 0.3f;
     /* smoke */
     e->smoke.enabled = true;
-    e->smoke.lifetime = 3.0f;
-    { const float tv[] = { 0.0f, 1.0f, 0.3f, 0.6f, 1.0f, 0.0f };
-      wcurve_init(&e->smoke.emission, 3, tv); }
-    e->smoke.buoyancy = 2.2f;
-    e->smoke.dissipation = 0.35f;
-    e->smoke.expansion = 0.5f;
+    e->smoke.lifetime = 1.00000012f;   /* exact bits of the saved nuke.scm (1.00000012) */
+    { const float tv[] = { 0.0f, 2.0f, 0.214574903f, 2.0f, 0.635627508f, 1.03225803f, 1.0f, 0.0f };
+      wcurve_init(&e->smoke.emission, 4, tv); }
+    e->smoke.buoyancy = 0.0f;
+    e->smoke.dissipation = 0.0f;
+    e->smoke.expansion = 0.0f;
     e->smoke.grid = 64;
     e->smoke.steps = 32;
     e->smoke.seed = 4242u;
@@ -235,11 +257,15 @@ static inline bool effect_save(const Effect* e, const char* path) {
             e->light.enabled ? 1 : 0, (double)e->light.lifetime,
             (double)e->light.r, (double)e->light.g, (double)e->light.b);
     fx_write_curve(f, "intensity", &e->light.intensity);
+    fx_write_curve(f, "cr", &e->light.cr);
+    fx_write_curve(f, "cg", &e->light.cg);
+    fx_write_curve(f, "cb", &e->light.cb);
     fprintf(f, " (radius %.9g) (offset %.9g %.9g %.9g))\n",
             (double)e->light.radius, (double)e->light.ox, (double)e->light.oy, (double)e->light.oz);
     fprintf(f, " (blast (enabled %d) (lifetime %.9g)",
             e->blast.enabled ? 1 : 0, (double)e->blast.lifetime);
     fx_write_curve(f, "radius", &e->blast.radius);
+    fx_write_curve(f, "rise", &e->blast.rise);
     fprintf(f, " (noise %.9g) (seed %u) (stretch %.9g) (color %.9g %.9g %.9g))\n",
             (double)e->blast.noise_amp, e->blast.noise_seed, (double)e->blast.stretch,
             (double)e->blast.r, (double)e->blast.g, (double)e->blast.b);
@@ -363,6 +389,9 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->light.lifetime  = fx_real(s7, L, "lifetime", e->light.lifetime);
         fx_color(s7, L, "color", &e->light.r, &e->light.g, &e->light.b);
         fx_curve(s7, L, "intensity", &e->light.intensity);
+        fx_curve(s7, L, "cr", &e->light.cr);
+        fx_curve(s7, L, "cg", &e->light.cg);
+        fx_curve(s7, L, "cb", &e->light.cb);
         e->light.radius    = fx_real(s7, L, "radius", e->light.radius);
         fx_vec3(s7, L, "offset", &e->light.ox, &e->light.oy, &e->light.oz);
     }
@@ -371,6 +400,7 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->blast.enabled   = fx_bool(s7, B, "enabled", e->blast.enabled);
         e->blast.lifetime  = fx_real(s7, B, "lifetime", e->blast.lifetime);
         fx_curve(s7, B, "radius", &e->blast.radius);
+        fx_curve(s7, B, "rise", &e->blast.rise);
         e->blast.noise_amp = fx_real(s7, B, "noise", e->blast.noise_amp);
         e->blast.noise_seed = (uint32_t)fx_int(s7, B, "seed", e->blast.noise_seed);
         e->blast.stretch   = fx_real(s7, B, "stretch", e->blast.stretch);
@@ -412,9 +442,20 @@ static inline bool effect_light_at(const Effect* e, const EffectPlay* p, WoolPoi
     out->x = p->ox + e->light.ox;
     out->y = p->oy + e->light.oy;
     out->z = p->oz + e->light.oz;
-    out->r = e->light.r; out->g = e->light.g; out->b = e->light.b;
+    /* colour ramp: base colour * per-channel multiplier over normalised life */
+    out->r = fmaxf(0.0f, e->light.r * wcurve_eval(&e->light.cr, lt));
+    out->g = fmaxf(0.0f, e->light.g * wcurve_eval(&e->light.cg, lt));
+    out->b = fmaxf(0.0f, e->light.b * wcurve_eval(&e->light.cb, lt));
     out->intensity = wcurve_eval(&e->light.intensity, lt);
     return true;
+}
+
+/** @brief The blast layer's vertical rise (world z-offset) at time t
+ *         (0 when expired) — the fireball/stem lift for nuke-style effects. */
+static inline float effect_blast_rise_at(const Effect* e, const EffectPlay* p) {
+    if (!e->blast.enabled || !p->active || p->t > e->blast.lifetime) return 0.0f;
+    const float lt = e->blast.lifetime > 1e-6f ? p->t / e->blast.lifetime : 1.0f;
+    return wcurve_eval(&e->blast.rise, lt);
 }
 
 /** @brief The blast layer's radius/stretch at time t (0 when expired). */

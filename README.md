@@ -75,10 +75,13 @@ Each authored effect saves as **one s7 file** (`<exe>/effects/<name>.scm`):
 
 ```scheme
 ((version 1)
- (name "explosion_corrosive")
+ (name "nuke")   ; the default effect loaded on start
  (light (enabled 1) (lifetime 1.2) (color 1.0 0.55 0.2)
-        (intensity ((0 9) (0.15 4) (1 0))) (radius 10) (offset (0 0 1.5)))
+        (intensity ((0 9) (0.15 4) (1 0)))
+        (cr ((0 1) (1 1))) (cg ((0 1) (1 1))) (cb ((0 1) (1 1)))
+        (radius 10) (offset (0 0 1.5)))
  (blast (enabled 1) (lifetime 0.8) (radius ((0 0.5) (0.12 7) (0.5 2) (1 0)))
+        (rise ((0 0) (1 0)))
         (noise 0.6) (seed 20260101) (stretch 1.8) (color 1.0 0.8 0.4))
  (sparks (enabled 1) (lifetime 1.5) (count 220) (speed ((0 14) (1 6)))
          (gravity 9) (size 0.35) (seed 777) (color 1.0 0.7 0.3))

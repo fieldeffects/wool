@@ -1,8 +1,9 @@
 #|
  | src/fxlight.scm — the LIGHT layer group of the effect rack: one transient
- | point light (colour, intensity curve over lifetime, radius/attenuation,
- | position offset, lifetime, enable). Row map: 0 group label, 1 EN, 2..4 R/G/B,
- | 5..7 INTENSITY curve widget, 8 RADIUS, 9..11 OX/OY/OZ, 12 LIFE.
+ | point light (base colour, colour-ramp curves over lifetime, intensity curve,
+ | radius/attenuation, position offset, lifetime, enable).
+ | Row map: 0 group label, 1 EN, 2..4 R/G/B, 5..7 INTENSITY curve, 8 RADIUS,
+ | 9..11 OX/OY/OZ, 12 LIFE, 13..15 CR, 16..18 CG, 19..21 CB (colour ramp).
  |#
 (define light-id       (encode-uid mt-light 0 pt-node 0))
 (define lt-title-uid   (encode-uid mt-light 0 pt-text 1))
@@ -26,9 +27,15 @@
 (define lt-oz-label-uid (encode-uid mt-light 0 pt-text 10))
 (define lt-life-uid (encode-uid mt-light 0 pt-control 10))
 (define lt-life-label-uid (encode-uid mt-light 0 pt-text 11))
+(define lt-cr-curve-uid (encode-uid mt-light 0 pt-control 11))   ; colour ramp R
+(define lt-cg-curve-uid (encode-uid mt-light 0 pt-control 12))   ; colour ramp G
+(define lt-cb-curve-uid (encode-uid mt-light 0 pt-control 13))   ; colour ramp B
+(define lt-cr-label-uid (encode-uid mt-light 0 pt-text 12))
+(define lt-cg-label-uid (encode-uid mt-light 0 pt-text 13))
+(define lt-cb-label-uid (encode-uid mt-light 0 pt-text 14))
 
 (define light-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define light-height (+ (ui-row 13) ui-row-h ui-pad))
+(define light-height (+ (ui-row 22) ui-row-h ui-pad))
 (define light-anchors ANCHOR_NONE)
 
 (define (light-descriptor)
@@ -57,4 +64,11 @@
       (ui-ribbon-label-slider light-id lt-oz-label-uid lt-oz-uid "OZ" (ui-row 11)
                        ui-slider-w 1.5 -20 20 0.5 0.1)
       (ui-label-slider light-id lt-life-label-uid lt-life-uid "LIFE" (ui-row 12)
-                       ui-slider-w 1.2 0.1 8 0.1 0.01))))
+                       ui-slider-w 1.2 0.1 8 0.1 0.01)
+      ;; colour ramp over lifetime (per-channel multiplier of the base colour)
+      (list (ui-text light-id lt-cr-label-uid "CR" ui-pad (ui-row 13) ui-label-w))
+      (ui-curve light-id lt-cr-curve-uid (ui-row 13))
+      (list (ui-text light-id lt-cg-label-uid "CG" ui-pad (ui-row 16) ui-label-w))
+      (ui-curve light-id lt-cg-curve-uid (ui-row 16))
+      (list (ui-text light-id lt-cb-label-uid "CB" ui-pad (ui-row 19) ui-label-w))
+      (ui-curve light-id lt-cb-curve-uid (ui-row 19)))))

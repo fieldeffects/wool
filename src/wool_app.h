@@ -92,14 +92,24 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         }
     }
     effect_defaults(&ed.fx);
-    wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
+    {
+        /* Startup effect = the saved effects/<name>.scm when it exists, so
+         * save -> exit -> launch restores exactly what was saved. WOOL_LOAD
+         * overrides the path; effect_defaults is the fresh-install fallback.
+         * Either way the rack widgets are pushed from ed->fx (inside
+         * wool_fx_load, or explicitly in the fallback) — otherwise the widgets
+         * keep their s7 defaults and poll_rack clobbers ed->fx on frame 1. */
+        char path[1200];
+        const char* env = getenv("WOOL_LOAD");
+        if (env && env[0]) snprintf(path, sizeof path, "%s", env);
+        else snprintf(path, sizeof path, "%s/%s.scm", ed.effects_dir, ed.effect_name);
+        FILE* fp = fopen(path, "rb");
+        if (fp) { fclose(fp); wool_fx_load(&ed, path); }
+        else { wool_fx_push_widgets(&ed); wool_env_push_all(&ed); }
+    }
     wool_noise_load(&ed);
     wool_scene_build(&ed);
-    {
-        const char* env = getenv("WOOL_LOAD");
-        if (env && env[0]) wool_fx_load(&ed, env);
-    }
     if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
         WOOL_ERR("[wool] failed to initialize renderer backend\n");
         SDL_DestroyWindow(ed.window);
@@ -464,6 +474,25 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         ed.sc_terrain->repaint = true;
     }
     effect_defaults(&ed.fx);
+    /* WOOL_HEADLESS_FULLFX=1 keeps the full nuke lifetimes (for late-frame
+     * captures); the default run clamps them so the expire + smoke-fade
+     * checks complete inside the 200-frame budget */
+    const bool fullfx = getenv("WOOL_HEADLESS_FULLFX") != nullptr;
+    if (!fullfx) {
+        ed.fx.light.lifetime = 1.2f;
+        ed.fx.blast.lifetime = 0.8f;
+        ed.fx.sparks.lifetime = 1.5f;
+        ed.fx.smoke.lifetime = 3.0f;
+        /* the saved nuke has buoy/diss/exp = 0 (smoke never fades) — restore
+         * the panel defaults so the smoke-fade check can complete in-budget */
+        ed.fx.smoke.buoyancy = 2.2f;
+        ed.fx.smoke.dissipation = 0.35f;
+        ed.fx.smoke.expansion = 0.5f;
+    }
+    /* push ALL rack widgets from fx — otherwise poll_rack writes the s7 slider
+     * defaults back into fx every frame (lifetimes included: the effect would
+     * never expire in-budget, and saves would not match what the UI shows) */
+    wool_fx_push_widgets(&ed);
     wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
     wool_noise_load(&ed);
@@ -529,7 +558,12 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     uint64_t mesh_px = 0, fx_px = 0;
     float alpha30 = -1.0f;
     int ppm_peak = 0, ppm_smoke = 0;
-    for (int frame = 0; frame < 200; ++frame) {   /* > smoke lifetime (3s) so the
+    /* frame budget + dump frames are env-tunable for late-effect captures:
+     * WOOL_H_FRAMES / WOOL_H_PEAK / WOOL_H_SMOKE (defaults 200 / 30 / 100) */
+    const int h_frames = (int)strtol(getenv("WOOL_H_FRAMES") ? getenv("WOOL_H_FRAMES") : "200", nullptr, 10);
+    const int h_peak   = (int)strtol(getenv("WOOL_H_PEAK")   ? getenv("WOOL_H_PEAK")   : "30",  nullptr, 10);
+    const int h_smoke  = (int)strtol(getenv("WOOL_H_SMOKE")  ? getenv("WOOL_H_SMOKE")  : "100", nullptr, 10);
+    for (int frame = 0; frame < h_frames; ++frame) {   /* > smoke lifetime (3s) so the
                                                        effect must expire */
         if (frame == 10) {
             WoolHit hit;
@@ -541,10 +575,10 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         wool_poll_rack(&ed);
         wool_sync_readouts(&ed);
         wool_effect_step(&ed, 1.0f / 60.0f);
-        if (frame == 30) alpha30 = ed.smoke_alpha;
+        if (frame == h_peak) alpha30 = ed.smoke_alpha;
         field_new_frame(ed.field);
         field_draw_scene(ed.field);
-        if (frame == 30 || frame == 100) {
+        if (frame == h_peak || frame == h_smoke) {
             Frame out;
             field_frame_init(&out, w, h);
             field_composite(ed.field, &out, 0, 0);
@@ -553,7 +587,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             for (uint32_t i = 0; i < out.width * out.height; ++i) {
                 if (out.data[i] != bg && (out.data[i] & 0xFF) == 0xFF) ++cnt;
             }
-            if (frame == 30) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
+            if (frame == h_peak) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
             else { fx_px = cnt; ppm_smoke = wool_write_ppm(&out, "wool_headless_smoke.ppm"); }
             field_frame_flush(&out);
         }
@@ -566,22 +600,24 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     CHECK(ppm_smoke == 0, "wrote wool_headless_smoke.ppm");
     CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
           ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
-    CHECK(!ed.play.active, "effect expired after its lifetime");
-    CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f at frame 30)", alpha30);
-    CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
-          ed.smoke_alpha);
+    if (!fullfx) {
+        CHECK(!ed.play.active, "effect expired after its lifetime");
+        CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
+              ed.smoke_alpha);
 
-    /* smoke fade-out: after the effect ends the tile keeps dissipating (boosted)
-     * until its mass drops below the fade threshold — no abrupt cut */
-    {
-        const double m0 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
-        int guard = 0;
-        while (ed.smoke_alive && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
-        const double m1 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
-        CHECK(!ed.smoke_alive && m1 <= WOOL_SMOKE_FADE_MASS,
-              "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
-              m0, m1, guard);
+        /* smoke fade-out: after the effect ends the tile keeps dissipating
+         * (boosted) until its mass drops below the fade threshold — no cut */
+        {
+            const double m0 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+            int guard = 0;
+            while (ed.smoke_alive && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
+            const double m1 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+            CHECK(!ed.smoke_alive && m1 <= WOOL_SMOKE_FADE_MASS,
+                  "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
+                  m0, m1, guard);
+        }
     }
+    CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f)", alpha30);
 
     /* terrain toggle end-to-end: off -> empty scene, back on -> restored */
     {
