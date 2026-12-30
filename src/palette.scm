@@ -56,6 +56,7 @@
 ;; editor canvas + viewport grid (wool-side only, not in the library enum)
 (define pal-wool-bg            #x141A1FFF)  ; wool canvas background — darker than pal-contrast
 (define pal-grid                 #x2E3C43FF)  ; viewport ground grid MAJOR lines (every 4 cells)
+(define pal-envelope            #x546E7AFF)  ; envelope widget (ST_ENVELOPE): line AND control points
 ;; sidebar icon OFF-state tint: a grey between pal-second-background and
 ;; pal-highlight, still brighter than the button bg (wool-side only)
 (define pal-icon-dim             #x3A4E58FF)

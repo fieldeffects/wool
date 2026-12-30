@@ -20,6 +20,9 @@
 #include "../src/smoke.h"
 #include "../src/geom.h"
 
+#include "../field/field.h"
+#include "../field/plugins/envelope.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -326,6 +329,97 @@ static void test_manifold_prop(void) {
     free(vox);
 }
 
+/* --- envelope plugin (field/plugins/envelope.h) ---------------------------------
+ * Regression test for the drag-repaint bug: moving a control point used to
+ * duplicate the polyline and smear the widget background, because the old
+ * host-side widget drew into FG without erasing its rect first. The plugin
+ * now erases the widget rect (BUTTONS fill) on every draw.
+ */
+
+static int g_env_cb_count = 0;
+static void test_env_cb(Entity* restrict e, void* user) {
+    (void)e; (void)user;
+    ++g_env_cb_count;
+}
+
+static uint32_t count_colour_in(const Field* restrict f, const ltrb32u* restrict r, uint32_t col) {
+    const Frame* fg = f->layer[FG];
+    uint32_t n = 0;
+    for (uint32_t y = r->t; y <= r->b && y < fg->height; ++y)
+        for (uint32_t x = r->l; x <= r->r && x < fg->width; ++x)
+            if (fg->data[(size_t)y * fg->width + x] == col) ++n;
+    return n;
+}
+
+static void test_envelope_plugin(void) {
+    printf("[envelope] field plugin: render, drag repaint (no duplicate line), release\n");
+    Field* f = fieldCreateField(0, 0, 300, 140, 16, ROOT);
+    const uint32_t t = field_plugin_envelope_register(f);
+    CHECK(t != FIELD_SECTOR_INVALID && (int)t >= (int)ST_LIMIT,
+          "ST_ENVELOPE registered as a plugin type (id %u >= ST_LIMIT %d)", t, (int)ST_LIMIT);
+
+    Node* node = fieldCreateNode(f, 260, 120, 2);
+    SectorDescriptor d;
+    memset(&d, 0, sizeof d);
+    d.id        = 0x01010101u;   /* test-only uid, same shape as encode-uid 1 1 1 1 */
+    d.node_id   = node->uid;
+    d.bounds    = (ltwh32u){ .l = 20, .t = 20, .w = 200, .h = 60 };
+    d.core_type = F_CT_STATIC;
+    d.type      = (SectorType)t;
+    Entity* e = fieldCreateEntity(node, &d);
+    CHECK(e && e->extension, "envelope entity created with extension");
+    fieldPlaceNode(f, node, 10, 10);
+
+    const float tv[] = { 0.0f, 0.9f, 0.5f, 0.4f, 1.0f, 0.0f };
+    field_env_set_points(e, tv, 3);
+    field_env_set_colours(e, FIELD_ENV_COLOUR, FIELD_ENV_COLOUR, FIELD_ENV_FRAME_COLOUR);
+    field_env_set_changed(e, test_env_cb, nullptr);
+    field_draw_scene(f);
+    const uint32_t n1 = count_colour_in(f, &e->bounds, FIELD_ENV_COLOUR);
+    const uint32_t bg1 = count_colour_in(f, &e->bounds, BUTTONS);
+    /* 3 control points at 5x5 = 75 point pixels plus the AA polyline core */
+    CHECK(n1 >= 75, "initial draw: %u envelope-colour pixels (line + 3x 5x5 points)", n1);
+    CHECK(bg1 > 100, "widget background erased/filled on draw (%u BUTTONS px)", bg1);
+
+    /* grab control point 1 (t=0.5, v=0.4) and drag it up-right */
+    float sx, sy;
+    field_env_pt_pos(e, (const Envelope*)e->extension, 1, &sx, &sy);
+    const int hx = (int)sx, hy = (int)sy;
+    field_hit_test_down(f, hx, hy, LMB);
+    CHECK(f->pressed == e, "press on a control point grabs the widget");
+    CHECK(((const Envelope*)e->extension)->drag_idx == 1, "drag_idx == 1 (middle point hit)");
+    const int cb0 = g_env_cb_count;
+    field_hit_test_drag(f, hx + 60, hy - 24);
+    CHECK(g_env_cb_count > cb0, "change callback fired on drag (%d -> %d)", cb0, g_env_cb_count);
+    field_draw_scene(f);
+    const uint32_t n2 = count_colour_in(f, &e->bounds, FIELD_ENV_COLOUR);
+    CHECK(n2 <= n1 + n1 / 2, "repaint after drag does NOT duplicate the line (%u -> %u px)", n1, n2);
+
+    /* the old bug accumulated the polyline on EVERY repaint of the same state;
+     * repainting an unchanged widget must be bitwise stable (exact same pixels) */
+    field_hit_test_drag(f, hx + 20, hy - 40);
+    field_draw_scene(f);
+    const uint32_t n3 = count_colour_in(f, &e->bounds, FIELD_ENV_COLOUR);
+    CHECK(n3 <= n2 * 2, "second drag repaint not duplicated (%u -> %u px)", n2, n3);
+    e->repaint = true;
+    field_draw_scene(f);
+    const uint32_t n4 = count_colour_in(f, &e->bounds, FIELD_ENV_COLOUR);
+    CHECK(n4 == n3, "same-state repaint is exact (%u -> %u px, no accumulation)", n3, n4);
+
+    float out[2 * FIELD_ENV_MAX_POINTS];
+    uint32_t npts = 0;
+    field_env_get_points(e, out, &npts);
+    CHECK(npts == 3 && fabsf(out[2] - 0.5f) > 0.05f, "point 1 moved by the drag (t=%.3f)", out[2]);
+    CHECK(out[0] <= out[2] + 1e-4f && out[2] <= out[4] + 1e-4f, "points stay sorted by t after drag");
+    CHECK(out[3] >= 0.0f && out[3] <= 1.0f, "v clamped to [0,1] (v=%.3f)", out[3]);
+
+    field_hit_test_up(f, hx + 20, hy - 40, LMB);
+    CHECK(((const Envelope*)e->extension)->drag_idx == -1, "release ends the drag");
+    CHECK(g_env_cb_count > cb0 + 1, "change callback fired again on release (%d total)", g_env_cb_count);
+
+    fieldDestroyField(f);
+}
+
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_effect_roundtrip();
@@ -335,6 +429,7 @@ int main(void) {
     test_field_plane();
     test_scene_determinism();
     test_manifold_prop();
+    test_envelope_plugin();
     printf("[wool-tests] %s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail > 100 ? 100 : g_fail;
 }

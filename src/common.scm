@@ -198,15 +198,16 @@
 (define (ui-ribbon-label-slider node label-uid slider-uid text row slider-w dv mn mx sc sf)
   (ui-label-slider-style node label-uid slider-uid text row slider-w SS_RIBBON dv mn mx sc sf))
 
-;; The curve editor widget (ST_CURVE plugin, src/curveview.h) spanning the
-;; content row: (ui-curve node uid row) -> sector list.
+;; The envelope (curve editor) widget — ST_ENVELOPE, the dedicated field
+;; plugin field/plugins/envelope.h — spanning the content row:
+;; (ui-curve node uid row) -> sector list.
 (define (ui-curve node uid row)
   (list
     (sector ID: uid NodeID: node
             Left: ui-pad Top: row
             Width: (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w)
             Height: ui-curve-h
-            Type: ST_CURVE CoreType: F_CT_STATIC Flags: 0)))
+            Type: ST_ENVELOPE CoreType: F_CT_STATIC Flags: 0)))
 
 ;; Text pixel width: one 8px glyph advance per character.
 (define (text-w s) (* (string-length s) ui-text-h))

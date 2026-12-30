@@ -40,7 +40,19 @@
 #include "effect.h"
 #include "smoke.h"
 #include "viewport.h"
-#include "curveview.h"
+#include "field/plugins/envelope.h"   /* ST_ENVELOPE curve widget (field plugin) */
+
+/** @brief Host-side binding between one envelope widget and one Effect curve.
+ *         The field plugin owns the points (normalised) and the drag; the host
+ *         maps v fractions affinely onto [vmin, vmax] when writing back. */
+typedef struct WoolEnvBind {
+    Entity* e;        ///< the ST_ENVELOPE entity (null until init.scm read-back)
+    WCurve* c;        ///< the Effect curve being edited
+    float   vmin, vmax; ///< value range for the v-fraction mapping
+} WoolEnvBind;
+
+/** @brief Sector type id of the envelope plugin (field_plugin_envelope_register). */
+static uint32_t wool_env_type = FIELD_SECTOR_INVALID;
 /* Host-side renderer layer slots (same map as loom's editor.h). Defined before
  * preview_gpu.h, which uses R_LAYER_SN for the SN-stencil clip textures. */
 enum { R_LAYER_BG = 0, R_LAYER_NG, R_LAYER_FG, R_LAYER_TL, R_LAYER_ST, R_LAYER_SN };
@@ -133,9 +145,8 @@ typedef struct {
     Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
     bool trig_was, regen_was, save_was, load_was;
 
-    /* curve drag state */
-    Entity* curve_drag;            /* pressed ST_CURVE entity or null */
-    int     curve_drag_idx;
+    /* envelope widgets (field plugin owns the drag; host only maps values) */
+    WoolEnvBind env[4];            /* light.intensity, blast.radius, sparks.speed, smoke.emission */
 
     /* scene */
     WField world;
@@ -297,21 +308,59 @@ static inline void wool_read_palette(Wool* restrict ed) {
         wool_s7_color(s7, "pal-grid",  vp_col_grid),
         wool_s7_color(s7, "pal-green",  vp_col_highlight),
         wool_s7_color(s7, "pal-accent", vp_col_marker));
-    /* curve widget colours */
-    const uint32_t col_line = wool_s7_color(s7, "pal-green", 0xC3E88DFF);
-    const uint32_t col_pt = wool_s7_color(s7, "pal-yellow", 0xFFCB6BFF);
+    /* envelope widget colours: line AND points are pal-envelope (546E7A),
+     * the border is pal-border — set through the plugin's colour API */
+    const uint32_t col_env = wool_s7_color(s7, "pal-envelope", 0x546E7AFF);
     const uint32_t col_frame = wool_s7_color(s7, "pal-border", 0x2A373EFF);
     for (uint32_t n = 1; n < ed->field->nodes; ++n) {
         Node* node = &ed->field->node[n];
         for (uint32_t i = 0; i < node->entities; ++i) {
             Entity* e = &node->at[i];
-            if (e->type != wool_curve_type) continue;
-            WoolCurveView* ext =e->extension;
-            ext->col_line = col_line;
-            ext->col_pt = col_pt;
-            ext->col_frame = col_frame;
+            if (e->type != wool_env_type) continue;
+            field_env_set_colours(e, col_env, col_env, col_frame);
         }
     }
+}
+
+/* --- envelope widget <-> Effect curve sync -------------------------------------- */
+
+/** @brief Push one Effect curve into its envelope widget as normalised points. */
+static inline void wool_env_push(Wool* restrict ed, int i) {
+    if (i < 0 || i >= 4) return;
+    WoolEnvBind* b = &ed->env[i];
+    if (!b->e || !b->c) return;
+    const WCurve* c = b->c;
+    float tv[FIELD_ENV_MAX_POINTS * 2];
+    const uint32_t n = c->n > 0 ? (uint32_t)c->n : 1;
+    for (uint32_t k = 0; k < n && k < FIELD_ENV_MAX_POINTS; ++k) {
+        tv[2 * k]     = c->p[k].t;
+        tv[2 * k + 1] = b->vmax > b->vmin
+                        ? fminf(fmaxf((c->p[k].v - b->vmin) / (b->vmax - b->vmin), 0.0f), 1.0f)
+                        : 0.0f;
+    }
+    field_env_set_points(b->e, tv, n > FIELD_ENV_MAX_POINTS ? FIELD_ENV_MAX_POINTS : n);
+}
+
+static inline void wool_env_push_all(Wool* restrict ed) {
+    for (int i = 0; i < 4; ++i) wool_env_push(ed, i);
+}
+
+/** @brief Plugin change hook: a control point was dragged — write the normalised
+ *         points back into the Effect curve (affine v mapping) and bump the fx
+ *         revision so the preview re-evaluates. */
+static inline void wool_env_changed(Entity* restrict e, void* user) {
+    WoolEnvBind* b = (WoolEnvBind*)user;
+    if (!b || !b->c || !e) return;
+    float tv[FIELD_ENV_MAX_POINTS * 2];
+    uint32_t n = 0;
+    field_env_get_points(e, tv, &n);
+    if (n > WOOL_CURVE_MAX) n = WOOL_CURVE_MAX;
+    for (uint32_t k = 0; k < n; ++k) {
+        b->c->p[k].t = tv[2 * k];
+        b->c->p[k].v = b->vmin + tv[2 * k + 1] * (b->vmax - b->vmin);
+    }
+    b->c->n = (int)n;
+    ++wool_viewport_fx_gen;
 }
 
 /* --- UI build ------------------------------------------------------------------ */
@@ -321,14 +370,14 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     Field* f = fieldCreateField(0, 0, w, h, 16, ROOT);
     ed->field = f;
     const uint32_t vp_type = wool_viewport_register(f);
-    const uint32_t curve_type = wool_curve_register(f);
+    wool_env_type = field_plugin_envelope_register(f);
 
     WOOL_ERR("[wool] build_ui: s7\n");
     s7_scheme* s7 = s7_init();
     ed->s7 = s7;
     field_s7_bind(s7, f);
+    field_plugin_envelope_s7_bind(s7);   /* defines ST_ENVELOPE */
     s7_define_variable(s7, "ST_VIEWPORT", s7_make_integer(s7, (s7_int)vp_type));
-    s7_define_variable(s7, "ST_CURVE", s7_make_integer(s7, (s7_int)curve_type));
     s7_define_variable(s7, "*wool-width*", s7_make_integer(s7, (s7_int)w));
     s7_define_variable(s7, "*wool-height*", s7_make_integer(s7, (s7_int)h));
 
@@ -428,20 +477,21 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sm_b, "wool-sm-b-uid");
     #undef WOOL_ENT
 
-    /* wire the curve widgets to the effect's curves + value ranges */
-    struct { Entity* e; WCurve* c; float vmin, vmax; } curves[4] = {
+    /* wire the envelope widgets to the effect's curves + value ranges; the
+     * field plugin owns the points and the drag, the host writes back through
+     * wool_env_changed and pushes curve -> widget via wool_env_push_all */
+    const WoolEnvBind binds[4] = {
         { ed->lt_int_curve, &ed->fx.light.intensity, 0.0f, 16.0f },
         { ed->bl_rad_curve, &ed->fx.blast.radius,    0.0f, 12.0f },
         { ed->sp_spd_curve, &ed->fx.sparks.speed,     0.0f, 24.0f },
         { ed->sm_emi_curve, &ed->fx.smoke.emission,  0.0f,  2.0f },
     };
     for (size_t i = 0; i < 4; ++i) {
-        if (!curves[i].e) continue;
-        WoolCurveView* ext =curves[i].e->extension;
-        ext->curve = curves[i].c;
-        ext->vmin = curves[i].vmin;
-        ext->vmax = curves[i].vmax;
+        ed->env[i] = binds[i];
+        if (!ed->env[i].e) continue;
+        field_env_set_changed(ed->env[i].e, wool_env_changed, &ed->env[i]);
     }
+    wool_env_push_all(ed);
 
     if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node || !ed->scene_node ||
         !ed->light_node || !ed->blast_node || !ed->sparks_node || !ed->smoke_node ||
@@ -734,6 +784,7 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->sm_g, ed->fx.smoke.g);
     WOOL_SET(ed->sm_b, ed->fx.smoke.b);
     #undef WOOL_SET
+    wool_env_push_all(ed);   /* loaded curves -> envelope widgets */
     if (ed->field) ed->field->repaint = true;
     ++wool_viewport_fx_gen;
 }
@@ -880,16 +931,8 @@ static inline void wool_window_to_field(const Wool* restrict ed, SDL_Window* win
 static inline void wool_press(Wool* restrict ed, int x, int y, uint32_t bm) {
     Field* f = ed->field;
     field_hit_test_down(f, x, y, bm);
-    if (f->pressed && f->pressed->type == wool_curve_type && bm == LMB) {
-        ed->curve_drag = f->pressed;
-        ed->curve_drag_idx = wool_curve_hit(f->pressed, x, y);
-        if (ed->curve_drag_idx >= 0) {
-            WoolCurveView* ext =f->pressed->extension;
-            ext->dragging = true;
-            ext->drag_idx = ed->curve_drag_idx;
-            f->pressed->repaint = true;
-        }
-    } else if (f->pressed == ed->viewport && bm == LMB) {
+    /* ST_ENVELOPE press/drag/release are owned by the field plugin itself */
+    if (f->pressed == ed->viewport && bm == LMB) {
         WoolHit hit;
         if (wool_pick_at(ed, x, y, &hit)) {
             wool_trigger(ed, hit.px, hit.py, hit.pz);
@@ -904,21 +947,12 @@ static inline void wool_press(Wool* restrict ed, int x, int y, uint32_t bm) {
 static inline void wool_release(Wool* restrict ed, int x, int y, uint32_t bm) {
     (void)x; (void)y;
     field_hit_test_up(ed->field, x, y, bm);
-    if (ed->curve_drag) {
-        WoolCurveView* ext =ed->curve_drag->extension;
-        ext->dragging = false;
-        ed->curve_drag = nullptr;
-        ed->curve_drag_idx = -1;
-        ++wool_viewport_fx_gen;
-    }
 }
 
 static inline void wool_cursor_at(Wool* restrict ed, int fx, int fy) {
     Field* f = ed->field;
     if (f->drag || f->pressed) field_hit_test_drag(f, fx, fy);
     else field_hit_test(f, fx, fy);
-    if (ed->curve_drag && ed->curve_drag_idx >= 0)
-        wool_curve_move(ed->curve_drag, ed->curve_drag_idx, fx, fy);
     if (ed->viewport && f->pressed != ed->viewport) {
         WoolHit hit;
         if (wool_pick_at(ed, fx, fy, &hit))

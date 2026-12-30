@@ -80,6 +80,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
     wool_build_ui(&ed, w, h);
     WOOL_ERR("[wool] build_ui returned\n");
     effect_defaults(&ed.fx);
+    wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
     wool_noise_load(&ed);
     wool_scene_build(&ed);
@@ -436,6 +437,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     WOOL_ERR("[headless] build UI (%ux%u)\n", w, h);
     wool_build_ui(&ed, w, h);
     effect_defaults(&ed.fx);
+    wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
     wool_noise_load(&ed);
     wool_scene_build(&ed);

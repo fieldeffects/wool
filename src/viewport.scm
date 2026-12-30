@@ -3,7 +3,7 @@
  |
  | Loaded by the host after common.scm, before init.scm. Expects the host to
  | have bound *wool-width* / *wool-height* (window size), ST_VIEWPORT and
- | ST_CURVE (the plugin sector type ids registered in src/wool.h).
+ | ST_ENVELOPE (the plugin sector type ids registered in src/wool.h).
  |#
 
 (define viewport-id      (encode-uid mt-viewport 0 pt-node 0))
