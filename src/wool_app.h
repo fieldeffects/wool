@@ -154,7 +154,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         double pf_pump = 0, pf_mid = 0, pf_draw = 0, pf_fx = 0, pf_begin = 0, pf_upload = 0, pf_mesh = 0, pf_pass = 0, pf_present = 0;
         const double pump_t0 = wool_now();
 #endif
-        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active || ed.smoke_alive;
+        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || wool_fx_any_alive(&ed);
         /* OPT: always wait until the next frame deadline (SDL_WaitEventTimeout
          * still wakes immediately on input). The old fixed 100 ms sleep when
          * idle capped the idle loop at ~10 fps and added 100 ms input latency. */
@@ -198,7 +198,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 }
             }
         }
-        const bool active = ed.input_dirty || ed.field->repaint || ed.play.active || ed.smoke_alive;
+        const bool active = ed.input_dirty || ed.field->repaint || wool_fx_any_alive(&ed);
         ed.input_dirty = false;
         if (!active) {
             fps_frames = 0;
@@ -260,10 +260,8 @@ static inline int wool_run(uint32_t w, uint32_t h) {
             WoolCam cam;
             wool_cam_from_trig(&cam, &vt, ed.field->width, ed.field->height);
             preview_gpu_frame(&ed.gpu, &ed.renderer, &cam, &ed.light, ed.points, ed.point_count,
-                              ed.mats, &ed.world_mesh, &ed.blast_mesh,
-                              effect_blast_radius_at(&ed.fx, &ed.play) > 0.0f,
-                              &ed.fx, &ed.play, ed.sparks,
-                              ed.smoke_inited && ed.fx.smoke.enabled && ed.smoke_alive && ed.smoke_alpha > 0.0f ? &ed.smoke : nullptr,
+                              ed.mats, &ed.world_mesh,
+                              &ed.fx, ed.inst, ed.inst_count,
                               (uint32_t)(ed.viewport_node - ed.field->node));
             WOOL_ZONE_END();
 #if defined(WOOL_PERF)
@@ -317,7 +315,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 if (ed.fps_box) field_set_text_data(ed.fps_box, buf);
                 snprintf(buf, sizeof buf, "TRIS %u FX %s SMK %.0f", ed.world_mesh.tri_count,
                          ed.play.active ? "ON" : "--",
-                         ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0);
+                         wool_fx_mass(&ed));
                 if (ed.stats_box) field_set_text_data(ed.stats_box, buf);
                 if (ed.sc_name) field_set_text_data(ed.sc_name, ed.effect_name);
 #if defined(WOOL_RENDERER_VULKAN)
@@ -327,7 +325,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
 #endif
                 WOOL_LOG("[stats] FPS %.0f  TRIS %u  FX %s  SMOKE-MASS %.1f  GPU %d\n",
                          fps, ed.world_mesh.tri_count, ed.play.active ? "ON" : "--",
-                         ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0, gpu_flag);
+                         wool_fx_mass(&ed), gpu_flag);
                 ed.field->repaint = true;
                 fps_frames = 0;
                 fps_t0 = now;
@@ -423,7 +421,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         if (getenv("WOOL_PROFILE") && frame_no % 30 == 1)
             WOOL_LOG("[prof] frame %d: draw %.1f ms  tris %u  smoke-mass %.1f\n",
                      frame_no, t_draw * 1e3, ed.world_mesh.tri_count,
-                     ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0);
+                     wool_fx_mass(&ed));
     }
 
 #if defined(WOOL_RENDERER_VULKAN)
@@ -434,11 +432,9 @@ static inline int wool_run(uint32_t w, uint32_t h) {
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     wmesh_free(&ed.world_mesh);
-    wmesh_free(&ed.blast_mesh);
+    wool_fx_clear(&ed);
     wf_free(&ed.world);
     noisevol_free(&ed.noise);
-    if (ed.smoke_inited) smoke_free(&ed.smoke);
-    free(ed.sparks);
     free(ed.zbuf);
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
@@ -582,6 +578,25 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             CHECK(ed.play.active, "triggered at frame 10 (origin %.1f %.1f %.1f)",
                   ed.play.ox, ed.play.oy, ed.play.oz);
         }
+        /* WOOL_H_MULTI=1: RETRIGGER off + a second explosion at frame 40 — both
+         * must play simultaneously (the retrigger-off feature) */
+        if (getenv("WOOL_H_MULTI") && frame == 40) {
+            if (ed.sc_retrig) { ed.sc_retrig->value[CP_COARSE] = 0.0f; ed.sc_retrig->repaint = true; }
+            ed.retrig = false;
+            WoolHit hit;
+            if (wool_pick_at(&ed, cx - 220, cy + 60, &hit)) wool_trigger(&ed, hit.px, hit.py, hit.pz);
+            else wool_trigger(&ed, 10.0f, -8.0f, 6.0f);
+        }
+        if (getenv("WOOL_H_MULTI") && frame == 60) {
+            CHECK(ed.inst_count == 2, "two simultaneous explosions, old one kept (inst_count %u)", ed.inst_count);
+            CHECK(ed.inst_count == 2 && ed.inst[0].view.active && ed.inst[1].view.active,
+                  "both instances playing at frame 60");
+            CHECK(ed.inst_count == 2 && ed.inst[0].smoke_inited && ed.inst[1].smoke_inited &&
+                  smoke_mass(&ed.inst[0].smoke) > 0.0 && smoke_mass(&ed.inst[1].smoke) > 0.0,
+                  "both smoke tiles alive (masses %.0f / %.0f)",
+                  ed.inst_count == 2 ? smoke_mass(&ed.inst[0].smoke) : -1.0,
+                  ed.inst_count == 2 ? smoke_mass(&ed.inst[1].smoke) : -1.0);
+        }
         wool_poll_rack(&ed);
         wool_sync_readouts(&ed);
 #if defined(WOOL_PERF)
@@ -591,7 +606,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
 #if defined(WOOL_PERF)
         const double hf2 = wool_now();
 #endif
-        if (frame == h_peak) alpha30 = ed.smoke_alpha;
+        if (frame == h_peak && ed.inst_count > 0) alpha30 = ed.inst[0].smoke_alpha;
         field_new_frame(ed.field);
         field_draw_scene(ed.field);
 #if defined(WOOL_PERF)
@@ -622,21 +637,22 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
           (unsigned long long)fx_px);
     CHECK(ppm_peak == 0, "wrote wool_headless.ppm");
     CHECK(ppm_smoke == 0, "wrote wool_headless_smoke.ppm");
-    CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
-          ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
+    const bool sm0 = ed.inst_count > 0 && ed.inst[0].smoke_inited;
+    CHECK(sm0 && smoke_mass(&ed.inst[0].smoke) >= 0.0, "smoke tile ran (mass %.1f)",
+          sm0 ? smoke_mass(&ed.inst[0].smoke) : -1.0);
     if (!fullfx) {
         CHECK(!ed.play.active, "effect expired after its lifetime");
-        CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
-              ed.smoke_alpha);
+        CHECK(!sm0 || ed.inst[0].smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
+              sm0 ? ed.inst[0].smoke_alpha : -1.0f);
 
         /* smoke fade-out: after the effect ends the tile keeps dissipating
          * (boosted) until its mass drops below the fade threshold — no cut */
         {
-            const double m0 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
+            const double m0 = sm0 ? smoke_mass(&ed.inst[0].smoke) : 0.0;
             int guard = 0;
-            while (ed.smoke_alive && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
-            const double m1 = ed.smoke_inited ? smoke_mass(&ed.smoke) : 0.0;
-            CHECK(!ed.smoke_alive && m1 <= WOOL_SMOKE_FADE_MASS,
+            while (wool_fx_any_alive(&ed) && guard++ < 2400) wool_effect_step(&ed, 1.0f / 60.0f);
+            const double m1 = sm0 ? smoke_mass(&ed.inst[0].smoke) : 0.0;
+            CHECK(!wool_fx_any_alive(&ed) && m1 <= WOOL_SMOKE_FADE_MASS,
                   "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
                   m0, m1, guard);
         }
@@ -659,11 +675,9 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     WOOL_LOG("[headless] done: %d failures\n", g_fail_count);
     const int rc = g_fail_count > 100 ? 100 : g_fail_count;
     wmesh_free(&ed.world_mesh);
-    wmesh_free(&ed.blast_mesh);
+    wool_fx_clear(&ed);
     wf_free(&ed.world);
     noisevol_free(&ed.noise);
-    if (ed.smoke_inited) smoke_free(&ed.smoke);
-    free(ed.sparks);
     free(ed.zbuf);
     wool_sidebar_free_sprite();
     fieldDestroyField(ed.field);

@@ -32,6 +32,9 @@
 (define wool-scene-rocks 0)     ; rock blobs on the terrain — 0 = plain uniform block
 (define wool-terrain-on 0)   ; terrain block on/off — OFF by default; the SCENE
                              ; panel's TERRAIN checkbox mirrors this at startup
+(define wool-retrig 1)      ; RETRIGGER — ON: a new TRIGGER/LMB replaces all playing
+                             ; explosions; OFF: old ones keep playing, a new one is
+                             ; added (up to WOOL_MAX_FX simultaneously)
 
 ;; Default effect table (save/load target directory is <exe>/effects/).
 (define wool-effect-name "nuke")   ; the default effect loaded on start

@@ -4,7 +4,7 @@
  | on/off toggle, SAVE / LOAD of the s7 effect table, and the TIMELINE:
  | PLAY/PAUSE + LOOP + a T scrub slider (a position -> ribbon style).
  | Row map: 0 title, 1 SEED, 2 REGEN + TRIGGER, 3 SAVE + LOAD, 4 TERRAIN,
- | 5 name, 6 PLAY + LOOP, 7 T.
+ | 5 name, 6 PLAY + LOOP, 7 T, 8 RETRIGGER.
  |#
 (define scene-id        (encode-uid mt-scene 0 pt-node 0))
 (define sc-title-uid   (encode-uid mt-scene 0 pt-text 1))
@@ -27,9 +27,11 @@
 (define sc-loop-label-uid (encode-uid mt-scene 0 pt-text 10))
 (define sc-time-uid   (encode-uid mt-scene 0 pt-control 9))
 (define sc-time-label-uid (encode-uid mt-scene 0 pt-text 11))
+(define sc-retrig-uid (encode-uid mt-scene 0 pt-control 10))
+(define sc-retrig-label-uid (encode-uid mt-scene 0 pt-text 12))
 
 (define scene-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define scene-height (+ (ui-row 8) ui-row-h ui-pad))
+(define scene-height (+ (ui-row 9) ui-row-h ui-pad))
 (define scene-anchors ANCHOR_NONE)
 
 (define sc-title-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w))
@@ -60,4 +62,8 @@
       (ui-toggle-label scene-id sc-loop-uid sc-loop-label-uid "LOOP" sc-b1-x (ui-row 6) 0)
       ;; T is a POSITION (effect time) -> ribbon style
       (ui-ribbon-label-slider scene-id sc-time-label-uid sc-time-uid "T" (ui-row 7)
-                       ui-slider-w 0 0 60 0.5 0.1))))
+                       ui-slider-w 0 0 60 0.5 0.1)
+      ;; RETRIGGER — on (default): a new TRIGGER/LMB replaces all playing
+      ;; explosions; off: old ones keep playing and a new one is added
+      (ui-toggle-label scene-id sc-retrig-uid sc-retrig-label-uid "RETRIGGER"
+                       ui-pad (ui-row 8) wool-retrig))))

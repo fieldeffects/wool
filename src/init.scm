@@ -63,6 +63,7 @@
 (define wool-sc-save-uid  sc-save-uid)
 (define wool-sc-load-uid  sc-load-uid)
 (define wool-sc-terrain-uid sc-terrain-uid)
+(define wool-sc-retrig-uid  sc-retrig-uid)
 (define wool-sc-name-uid  sc-name-uid)
 (define wool-lt-en-uid      lt-en-uid)
 (define wool-lt-r-uid      lt-r-uid)
