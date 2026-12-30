@@ -1,9 +1,8 @@
 #|
  | src/fxblast.scm — the BLAST layer group: the emissive dynamic mesh (analytic
- | sphere deformed by the noise volume) scaled along a radius curve and lifted
- | along a rise (z) curve.
+ | sphere deformed by the noise volume) scaled along a radius curve.
  | Row map: 0 group label, 1 EN, 2..4 RADIUS curve, 5 NOISE, 6 SEED, 7 STRETCH,
- | 8..10 R/G/B, 11..13 RISE curve, 14 LIFE.
+ | 8..10 R/G/B.
  |#
 (define blast-id       (encode-uid mt-blast 0 pt-node 0))
 (define bl-title-uid   (encode-uid mt-blast 0 pt-text 1))
@@ -23,13 +22,9 @@
 (define bl-r-label-uid (encode-uid mt-blast 0 pt-text 7))
 (define bl-g-label-uid (encode-uid mt-blast 0 pt-text 8))
 (define bl-b-label-uid (encode-uid mt-blast 0 pt-text 9))
-(define bl-rise-curve-uid (encode-uid mt-blast 0 pt-control 9))   ; RISE (z) curve
-(define bl-rise-label-uid (encode-uid mt-blast 0 pt-text 10))
-(define bl-life-uid (encode-uid mt-blast 0 pt-control 10))          ; LIFE
-(define bl-life-label-uid (encode-uid mt-blast 0 pt-text 11))
 
 (define blast-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define blast-height (+ (ui-row 15) ui-row-h ui-pad))
+(define blast-height (+ (ui-row 11) ui-row-h ui-pad))
 (define blast-anchors ANCHOR_NONE)
 
 (define (blast-descriptor)
@@ -52,8 +47,4 @@
       (ui-label-slider blast-id bl-g-label-uid bl-g-uid "G" (ui-row 9)
                        ui-slider-w 0.8 0 1 0.05 0.01)
       (ui-label-slider blast-id bl-b-label-uid bl-b-uid "B" (ui-row 10)
-                       ui-slider-w 0.4 0 1 0.05 0.01)
-      (list (ui-text blast-id bl-rise-label-uid "RISE" ui-pad (ui-row 11) ui-label-w))
-      (ui-curve blast-id bl-rise-curve-uid (ui-row 11))
-      (ui-label-slider blast-id bl-life-label-uid bl-life-uid "LIFE" (ui-row 14)
-                       ui-slider-w 6 0.1 30 0.1 0.01)))))
+                       ui-slider-w 0.4 0 1 0.05 0.01))))

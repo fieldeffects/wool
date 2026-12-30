@@ -115,14 +115,13 @@ static inline void wool_sw_raster(const WoolCam* restrict cam, const WoolLight* 
                            const WoolMaterial mats[WOOL_MAT_MAX],
                            const WMesh* const* restrict meshes, uint32_t mesh_count,
                            Frame* restrict layer, const ltrb32u* restrict vb,
-                           float* restrict zbuf, bool clear_z) {
+                           float* restrict zbuf) {
     const uint32_t fw = layer->width, fh = layer->height;
     const int32_t cl = vb ? (int32_t)vb->l : 0;
     const int32_t cr = vb ? (int32_t)vb->r : (int32_t)fw - 1;
     const int32_t ct = vb ? (int32_t)vb->t : 0;
     const int32_t cb2 = vb ? (int32_t)vb->b : (int32_t)fh - 1;
-    if (clear_z)
-        for (uint32_t i = 0; i < fw * fh; ++i) zbuf[i] = -1e30f;
+    for (uint32_t i = 0; i < fw * fh; ++i) zbuf[i] = -1e30f;
     const float amb = light->ambient;
     const float lx = light->dx, ly = light->dy, lz = light->dz;
 
