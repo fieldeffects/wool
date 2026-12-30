@@ -36,6 +36,10 @@ param(
     # Pass -DWOOL_TRACY=OFF to cmake (Tracy zones compile to no-ops).
     [switch]$NoTracy,
 
+    # Pass -DWOOL_PERF=ON to cmake (verbose [perf] timing into wool-debug.log;
+    # mirrors the linux-release-perf preset).
+    [switch]$Perf,
+
     # Relative paths are resolved against the repository, not the caller's directory.
     [string]$BuildDirectory = '',
 
@@ -171,6 +175,7 @@ try {
     )
     if ($python) { $cmakeArgs += "-DPython3_EXECUTABLE=$python" }
     if ($NoTracy) { $cmakeArgs += "-DWOOL_TRACY=OFF" }
+    if ($Perf) { $cmakeArgs += "-DWOOL_PERF=ON" }
     & $cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed (exit $LASTEXITCODE)." }
 

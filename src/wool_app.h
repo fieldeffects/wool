@@ -155,12 +155,14 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         const double pump_t0 = wool_now();
 #endif
         const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 || ed.play.active || ed.smoke_alive;
-        if (had_work) {
+        /* OPT: always wait until the next frame deadline (SDL_WaitEventTimeout
+         * still wakes immediately on input). The old fixed 100 ms sleep when
+         * idle capped the idle loop at ~10 fps and added 100 ms input latency. */
+        {
             const double wait = next_frame - wool_now();
             wool_pump_events(&ed, wait > 0.0 ? (int)(wait * 1000.0) + 1 : 0);
-        } else {
-            wool_pump_events(&ed, 100);
         }
+        (void)had_work;
 #if defined(WOOL_PERF)
         pf_pump = (wool_now() - pump_t0) * 1e3;
         const double mid_t0 = wool_now();
@@ -201,6 +203,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
         if (!active) {
             fps_frames = 0;
             fps_t0 = wool_now();
+            next_frame = wool_now() + frame_interval;   /* keep the idle poll at refresh rate */
             continue;
         }
         const bool scene = ed.field->repaint;
@@ -569,6 +572,9 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     const int h_smoke  = (int)strtol(getenv("WOOL_H_SMOKE")  ? getenv("WOOL_H_SMOKE")  : "100", nullptr, 10);
     for (int frame = 0; frame < h_frames; ++frame) {   /* > smoke lifetime (3s) so the
                                                        effect must expire */
+#if defined(WOOL_PERF)
+        const double hf0 = wool_now();
+#endif
         if (frame == 10) {
             WoolHit hit;
             if (wool_pick_at(&ed, cx, cy, &hit)) wool_trigger(&ed, hit.px, hit.py, hit.pz);
@@ -578,10 +584,24 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         }
         wool_poll_rack(&ed);
         wool_sync_readouts(&ed);
+#if defined(WOOL_PERF)
+        const double hf1 = wool_now();
+#endif
         wool_effect_step(&ed, 1.0f / 60.0f);
+#if defined(WOOL_PERF)
+        const double hf2 = wool_now();
+#endif
         if (frame == h_peak) alpha30 = ed.smoke_alpha;
         field_new_frame(ed.field);
         field_draw_scene(ed.field);
+#if defined(WOOL_PERF)
+        {
+            const double hf3 = wool_now();
+            if (frame < 12 || frame % 20 == 0)
+                WOOL_PERF_LOG("[perf] hframe %d: %.2fms | poll %.2f fx %.2f draw %.2f\n",
+                             frame, (hf3 - hf0) * 1e3, (hf1 - hf0) * 1e3, (hf2 - hf1) * 1e3, (hf3 - hf2) * 1e3);
+        }
+#endif
         if (frame == h_peak || frame == h_smoke) {
             Frame out;
             field_frame_init(&out, w, h);

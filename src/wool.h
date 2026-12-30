@@ -794,6 +794,7 @@ static inline void wool_smoke_reset(Wool* restrict ed, float x, float y, float z
         const size_t n3 = (size_t)ed->smoke.n * ed->smoke.n * ed->smoke.n;
         memset(ed->smoke.density, 0, n3 * sizeof(float));
         memset(ed->smoke.vel, 0, n3 * 3 * sizeof(float));
+        ed->smoke.curl_nv = nullptr;   /* tile moved -> rebake the curl field */
     }
 }
 
@@ -885,6 +886,9 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
         if (ed->smoke_inited && ed->fx.smoke.enabled) {
             if (ed->play.t <= ed->fx.smoke.lifetime) {
                 WOOL_ZONE("smoke_step");
+#if defined(WOOL_PERF)
+                const double sk0 = wool_now();
+#endif
                 const float rate = effect_smoke_emission_at(&ed->fx, &ed->play);
                 const float br = effect_blast_radius_at(&ed->fx, &ed->play);
                 /* inject at a FIXED base — following the rise curve splits the
@@ -898,6 +902,9 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
                 smoke_step(&ed->smoke, &ed->fx.smoke, dt, &ed->noise);
                 ed->smoke_alive = true;
                 WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+                { static int kn; if (++kn % 10 == 0) WOOL_PERF_LOG("[perf] smoke_step %.2fms (grid %u)\n", (wool_now() - sk0) * 1e3, ed->fx.smoke.grid); }
+#endif
             } else if (smoke_mass(&ed->smoke) > WOOL_SMOKE_FADE_MASS) {
                 /* emission over (but other layers may still play): fade the smoke */
                 FxSmoke fxs = ed->fx.smoke;
@@ -947,20 +954,41 @@ static inline void wool_sw_overlay(Frame* restrict layer, const ltrb32u* restric
     const float br = effect_blast_radius_at(&ed->fx, &ed->play);
     if (br > 0.0f && !ed->blast_mesh.empty) meshes[nm++] = &ed->blast_mesh;
     { WOOL_ZONE("sw_raster");
+#if defined(WOOL_PERF)
+    const double r0 = wool_now();
+#endif
     wool_sw_raster(&cam, &ed->light, ed->points, ed->point_count, ed->mats,
                    meshes, nm, layer, bounds, ed->zbuf);
-    WOOL_ZONE_END(); }
+    WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+    { static int rn; if (++rn % 10 == 0) WOOL_PERF_LOG("[perf] sw_raster %.2fms (tris %u)\n", (wool_now() - r0) * 1e3, ed->world_mesh.tri_count); }
+#endif
+    }
     { WOOL_ZONE("sw_sparks");
+#if defined(WOOL_PERF)
+    const double s0 = wool_now();
+#endif
     wool_sw_sparks(&cam, &ed->fx, &ed->play, ed->sparks, layer, bounds, ed->zbuf);
-    WOOL_ZONE_END(); }
+    WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+    { static int sn; if (++sn % 10 == 0) WOOL_PERF_LOG("[perf] sw_sparks %.2fms\n", (wool_now() - s0) * 1e3); }
+#endif
+    }
     if (ed->smoke_inited && ed->fx.smoke.enabled && ed->smoke_alive && ed->smoke_alpha > 0.0f) {
         { WOOL_ZONE("sw_smoke_raymarch");
+#if defined(WOOL_PERF)
+        const double m0 = wool_now();
+#endif
         const float tint[3] = { ed->fx.smoke.r, ed->fx.smoke.g, ed->fx.smoke.b };
         smoke_raymarch_sw(&ed->smoke, &cam, tint, ed->fx.smoke.steps,
                          &ed->light, ed->points, ed->point_count, ed->light.ambient,
                          ed->smoke_alpha,
                          layer, bounds, ed->zbuf);
-        WOOL_ZONE_END(); }
+        WOOL_ZONE_END();
+#if defined(WOOL_PERF)
+        { static int mn; if (++mn % 10 == 0) WOOL_PERF_LOG("[perf] sw_smoke_raymarch %.2fms (steps %u, %ux%u)\n", (wool_now() - m0) * 1e3, ed->fx.smoke.steps, bounds->r - bounds->l, bounds->b - bounds->t); }
+#endif
+        }
     }
 }
 
