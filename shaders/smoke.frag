@@ -108,9 +108,14 @@ void main() {
         float fade = 1.0;
         float dndc = texelFetch(depthTex, ipix, 0).r;
         if (dndc < 1.0) {
-            /* vp maps view depth t to ndc z = 0.5 - t/(2*zr) (t0=0) */
+            /* vp maps view depth t to ndc z = 0.5 - t/(2*zr) (t0=0), larger t =
+             * nearer. The ray param tt is a DISTANCE from the near plane
+             * (tt=0 -> t=zr), so the sample's view depth is zr - tt*|w| —
+             * convert to t-space before comparing with the surface depth,
+             * exactly like the SW path (wool_cam_project) does. */
             float scene_t = (0.5 - dndc) * 2.0 * ubo.camW.w;
-            float diff = scene_t - tt;   /* >0: smoke in front of the surface */
+            float sample_t = ubo.camW.w - tt * length(ubo.camW.xyz);
+            float diff = sample_t - scene_t;   /* >0: smoke in front of the surface */
             fade = clamp(diff / 2.0, 0.0, 1.0);
         }
         /* envelope-driven opacity: alpha scales extinction AND in-scatter,

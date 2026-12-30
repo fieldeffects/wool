@@ -544,7 +544,7 @@ static inline void wool_scene_build(Wool* restrict ed) {
     /* no prop: the preview scene is the (optional) terrain block only */
     wfield_compute_sdf(f);
     wmesh_free(&ed->world_mesh);
-    wfield_extract_sn(f, &ed->world_mesh);
+    wfield_extract_sn_crystal(f, &ed->world_mesh);   /* faceted "crystal" shading */
     wool_mesh_aabb(&ed->world_mesh, &ed->world_aabb);
     if (ed->viewport) {
         WoolViewport* vext =ed->viewport->extension;

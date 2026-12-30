@@ -79,6 +79,18 @@ static inline int wool_run(uint32_t w, uint32_t h) {
     }
     wool_build_ui(&ed, w, h);
     WOOL_ERR("[wool] build_ui returned\n");
+    {
+        /* WOOL_TERRAIN=1 — test hook: enable the terrain block (default OFF) */
+        const char* envt = getenv("WOOL_TERRAIN");
+        if (envt && envt[0] == '1') {
+            ed.terrain_on = true;
+            if (ed.sc_terrain) {
+                ed.sc_terrain->value[CP_COARSE] = 1.0f;
+                ed.sc_terrain->value[CP_FINE] = 0.0f;
+                ed.sc_terrain->repaint = true;
+            }
+        }
+    }
     effect_defaults(&ed.fx);
     wool_env_push_all(&ed);   /* defaults -> envelope widgets */
     snprintf(ed.fx.name, sizeof ed.fx.name, "%s", ed.effect_name);
@@ -501,7 +513,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         wf_init(&f2, -hx, -hy, 0, ed.tg.size_x, ed.tg.size_y, 32);
         wfield_scene_terrain(&f2, ed.tg);
         wfield_compute_sdf(&f2);
-        wfield_extract_sn(&f2, &m2);
+        wfield_extract_sn_crystal(&f2, &m2);
         const bool same = m2.vert_count == ed.world_mesh.vert_count &&
                           memcmp(m2.v, ed.world_mesh.v,
                                  (size_t)m2.vert_count * sizeof(WVertex)) == 0;

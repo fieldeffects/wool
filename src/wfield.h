@@ -656,7 +656,8 @@ static inline bool wfield_load(WField* f, const char* dir) {
  *    differences, clamped at the grid border), never face normals
  *  - material = the solid cell of the bracketing pair, flat per quad
  */
-static inline void wfield_extract_sn(const WField* restrict f, WMesh* restrict mesh) {
+static inline void wfield_extract_sn_impl(const WField* restrict f, WMesh* restrict mesh,
+                                           bool crystal) {
     const int32_t x0 = f->x0, y0 = f->y0, z0 = f->z0;
     const int32_t x1 = x0 + (int32_t)f->sx, y1 = y0 + (int32_t)f->sy, z1 = z0 + (int32_t)f->sz;
     mesh->vert_count = 0;
@@ -823,6 +824,18 @@ static inline void wfield_extract_sn(const WField* restrict f, WMesh* restrict m
                         t[0] = q[0]; t[1] = q[2]; t[2] = q[1];
                         t[3] = q[0]; t[4] = q[3]; t[5] = q[2];
                     }
+                    if (crystal) {
+                        /* flat per-quad face normal (faceted "crystal" look)
+                         * instead of the per-vertex gradient (smooth) normal */
+                        const float fl = sqrtf(nx * nx + ny * ny + nz * nz);
+                        const float sgn = flip ? -1.0f : 1.0f;
+                        if (fl > 1e-9f) {
+                            const float fnx = sgn * nx / fl, fny = sgn * ny / fl, fnz = sgn * nz / fl;
+                            for (int i = 0; i < 6; ++i) {
+                                t[i].nx = fnx; t[i].ny = fny; t[i].nz = fnz;
+                            }
+                        }
+                    }
                     mesh->vert_count += 6;
                     mesh->tri_count += 2;
                     mesh->empty = false;
@@ -834,4 +847,15 @@ static inline void wfield_extract_sn(const WField* restrict f, WMesh* restrict m
 #undef DVID
 #undef SDF_AT
 #undef GRAD_AT
+}
+
+/** @brief Naive Surface Nets, SMOOTH shading (per-vertex gradient normals). */
+static inline void wfield_extract_sn(const WField* restrict f, WMesh* restrict mesh) {
+    wfield_extract_sn_impl(f, mesh, false);
+}
+
+/** @brief Naive Surface Nets, CRYSTAL shading (flat per-quad face normals —
+ *         faceted look). Same vertices/winding as the smooth variant. */
+static inline void wfield_extract_sn_crystal(const WField* restrict f, WMesh* restrict mesh) {
+    wfield_extract_sn_impl(f, mesh, true);
 }

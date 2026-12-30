@@ -29,7 +29,7 @@
 (define wool-scene-maxh 14)      ; max terrain height (cells)
 (define wool-scene-feature 18)   ; noise feature size (cells)
 (define wool-scene-seed 20260101)
-(define wool-scene-rocks 8)
+(define wool-scene-rocks 0)     ; rock blobs on the terrain — 0 = plain uniform block
 (define wool-terrain-on 0)   ; terrain block on/off — OFF by default; the SCENE
                              ; panel's TERRAIN checkbox mirrors this at startup
 
@@ -44,7 +44,7 @@
 ;; an extra emissive term in the material uniform, albedo added unlit.
 (define wool-materials
   (list
-    (list 1 0.62 0.55 0.47 0.80 0.0 0.0)   ; terrain dirt
+    (list 1 0.55 0.56 0.58 0.90 0.0 0.0)   ; terrain — uniform grey
     (list 2 0.45 0.60 0.38 0.85 0.0 0.0)   ; grass
     (list 3 0.51 0.67 1.00 0.45 0.1 0.0)   ; wet stone
     (list 4 1.00 0.80 0.42 0.60 0.0 0.0)   ; amber
