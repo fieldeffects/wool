@@ -1438,20 +1438,9 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             vkCmdBindVertexBuffers(cmd, 0, 1, &g->world.buf[f], &off);
             vkCmdDraw(cmd, world->vert_count, 1, 0, 0);
         }
-        for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
-            const FxInst* in = &inst[i];
-            if (!in->view.active) continue;
-            if (effect_blast_radius_at(fx, &in->view) > 0.0f && in->blast_mesh.vert_count && g->blast[i].cap) {
-                vkCmdPushConstants(cmd, g->mesh_layout,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof pc0, pc0);
-                vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast[i].buf[f], &off);
-                vkCmdDraw(cmd, in->blast_mesh.vert_count, 1, 0, 0);
-            }
-        }
     }
-    /* sparks on top (emissive billboards, depth-tested, no depth write) — one
-     * instanced draw per playing instance (firstInstance = its base offset) */
+    /* sparks (emissive billboards, depth-tested, no depth write) — one instanced
+     * draw per playing instance, BEFORE the blast so the fireball stays on top */
     if (g->spark_buf.cap) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_pipeline);
         const VkDeviceSize offs[2] = { 0, 0 };
@@ -1462,6 +1451,25 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_layout,
                                     0, 1, &g->spark_sets[f][i], 0, nullptr);
             vkCmdDraw(cmd, 6, g->spark_count[i], 0, g->spark_base[i]);
+        }
+    }
+    /* blast LAST in the mesh pass: the fireball renders over the sparks */
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->mesh_pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->mesh_layout,
+                            0, 1, &g->sets[f], 0, nullptr);
+    {
+        for (uint32_t i = 0; i < ninst && i < WOOL_MAX_FX; ++i) {
+            const FxInst* in = &inst[i];
+            if (!in->view.active) continue;
+            if (effect_blast_radius_at(fx, &in->view) > 0.0f && in->blast_mesh.vert_count && g->blast[i].cap) {
+                const float pc0[4] = { 0, 0, 0, 0 };
+                vkCmdPushConstants(cmd, g->mesh_layout,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof pc0, pc0);
+                const VkDeviceSize off = 0;
+                vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast[i].buf[f], &off);
+                vkCmdDraw(cmd, in->blast_mesh.vert_count, 1, 0, 0);
+            }
         }
     }
     vkCmdEndRenderPass(cmd);

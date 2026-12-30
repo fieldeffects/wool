@@ -991,25 +991,27 @@ static inline void wool_sw_overlay(Frame* restrict layer, const ltrb32u* restric
     wool_cam_from_trig(&cam, vt, layer->width, layer->height);
     if (!ed->zbuf)
         ed->zbuf = (float*)malloc((size_t)layer->width * layer->height * sizeof(float));
-    /* world + every ACTIVE instance's blast mesh, depth-tested together */
-    const WMesh* meshes[WOOL_MAX_FX + 1];
-    uint32_t nm = 0;
-    meshes[nm++] = &ed->world_mesh;
-    for (uint32_t i = 0; i < ed->inst_count; ++i) {
-        if (!ed->inst[i].view.active) continue;
-        const float br = effect_blast_radius_at(&ed->fx, &ed->inst[i].view);
-        if (br > 0.0f && !ed->inst[i].blast_mesh.empty) meshes[nm++] = &ed->inst[i].blast_mesh;
-    }
+    /* world first (fills the z-buffer), then sparks + smoke per instance, and
+     * the BLAST meshes LAST — the fireball is the topmost emitter, not buried
+     * under the sparks/smoke (still depth-tested against the terrain) */
     { WOOL_ZONE("sw_raster");
 #if defined(WOOL_PERF)
     const double r0 = wool_now();
 #endif
+    const WMesh* wm[1] = { &ed->world_mesh };
     wool_sw_raster(&cam, &ed->light, ed->points, ed->point_count, ed->mats,
-                   meshes, nm, layer, bounds, ed->zbuf);
+                   wm, 1, layer, bounds, ed->zbuf, true);
     WOOL_ZONE_END();
 #if defined(WOOL_PERF)
-    { static int rn; if (++rn % 10 == 0) WOOL_PERF_LOG("[perf] sw_raster %.2fms (tris %u, meshes %u)\n", (wool_now() - r0) * 1e3, ed->world_mesh.tri_count, nm); }
+    { static int rn; if (++rn % 10 == 0) WOOL_PERF_LOG("[perf] sw_raster %.2fms (tris %u)\n", (wool_now() - r0) * 1e3, ed->world_mesh.tri_count); }
 #endif
+    }
+    const WMesh* bmeshes[WOOL_MAX_FX];
+    uint32_t bn = 0;
+    for (uint32_t i = 0; i < ed->inst_count; ++i) {
+        if (!ed->inst[i].view.active) continue;
+        const float br = effect_blast_radius_at(&ed->fx, &ed->inst[i].view);
+        if (br > 0.0f && !ed->inst[i].blast_mesh.empty) bmeshes[bn++] = &ed->inst[i].blast_mesh;
     }
     /* sparks + smoke per instance (multiple explosions composite in order) */
     for (uint32_t i = 0; i < ed->inst_count; ++i) {
@@ -1041,6 +1043,13 @@ static inline void wool_sw_overlay(Frame* restrict layer, const ltrb32u* restric
 #endif
             }
         }
+    }
+    /* blast on top of the other emitters */
+    if (bn > 0) {
+        WOOL_ZONE("sw_raster_blast");
+        wool_sw_raster(&cam, &ed->light, ed->points, ed->point_count, ed->mats,
+                       bmeshes, bn, layer, bounds, ed->zbuf, false);   /* keep world depth: the buried lower hemisphere stays hidden */
+        WOOL_ZONE_END();
     }
 }
 
