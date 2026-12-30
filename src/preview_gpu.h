@@ -1064,6 +1064,27 @@ static inline void pg_upload_cells(PreviewGpu* restrict g, RendererContext* rest
                              .dstAccessMask = VK_ACCESS_SHADER_READ_BIT },
                          0, nullptr, 0, nullptr);
 }
+/* --- frame-safety helper ------------------------------------------------------------
+ * renderer_begin_frame waits AND RESETS in_flight_fences[current_frame]; the
+ * fence is re-signaled only at renderer_end_frame's submit. So INSIDE a frame
+ * (after begin_frame) the current slot's fence is unsignaled — waiting on
+ * ALL fences there with UINT64_MAX deadlocks (that was the click-hang: the
+ * first GPU-sim frame rebinds the smoke cell SSBO and waited on all fences).
+ * Slot f itself is guaranteed complete (begin_frame waited on it), so inside
+ * a frame we wait only on the OTHER slots — and BOUNDED: a failed acquire
+ * (swapchain out of date) also resets the fence without a following submit,
+ * so the other slot's fence may legitimately stay unsignaled for a while;
+ * on timeout the caller must DEFER the rebind to a later frame, never block. */
+static inline VkResult pg_wait_frames_except(RendererContext* restrict ctx, uint32_t f,
+                                             uint64_t timeout_ns) {
+    VkFence others[VK_MAX_FRAMES_IN_FLIGHT - 1];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i)
+        if (i != f) others[n++] = ctx->in_flight_fences[i];
+    if (!n) return VK_SUCCESS;
+    return vkWaitForFences(ctx->device, n, others, VK_TRUE, timeout_ns);
+}
+
 /* --- init / resize / destroy ------------------------------------------------------ */
 
 static inline bool preview_gpu_init(PreviewGpu* g, RendererContext* ctx, uint32_t w, uint32_t h) {
@@ -1343,20 +1364,26 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
         const int want_src = gpu_sim ? 1 : 2;
         if (want_src != g->smoke_src) {
             /* the bound cell buffer changes — the old one may still be read
-             * by the other in-flight frame, so wait for both fences before
-             * rewriting the descriptor sets (rare: solver/grid switch) */
-            vkWaitForFences(ctx->device, VK_MAX_FRAMES_IN_FLIGHT, ctx->in_flight_fences,
-                            VK_TRUE, UINT64_MAX);
-            g->smoke_src = want_src;
-            if (want_src == 2 && (smoke->n != g->rc_n || !g->rc_buf)) {
-                if (!pg_create_cells(g, ctx, smoke->n)) { g->smoke_src = 0; }
+             * by the OTHER in-flight frame, so wait for those fences (bounded,
+             * 1 s) before rewriting the descriptor sets (rare: solver/grid
+             * switch). NEVER wait on slot f here: begin_frame already
+             * waited+reset it and it is only re-signaled at end_frame —
+             * waiting on it inside the frame deadlocks (the click-hang). On
+             * timeout, defer the rebind to a later frame instead of blocking. */
+            if (pg_wait_frames_except(ctx, f, 1000000000ull) == VK_SUCCESS) {
+                g->smoke_src = want_src;
+                if (want_src == 2 && (smoke->n != g->rc_n || !g->rc_buf)) {
+                    if (!pg_create_cells(g, ctx, smoke->n)) { g->smoke_src = 0; }
+                }
+                if (g->smoke_src != 0) pg_write_smoke_sets(g, ctx);
+            } else {
+                WOOL_LOG("[wool] smoke cell-SSBO rebind deferred (other frame still in flight)\n");
             }
-            if (g->smoke_src != 0) pg_write_smoke_sets(g, ctx);
         } else if (want_src == 2 && (smoke->n != g->rc_n || !g->rc_buf)) {
-            vkWaitForFences(ctx->device, VK_MAX_FRAMES_IN_FLIGHT, ctx->in_flight_fences,
-                            VK_TRUE, UINT64_MAX);
-            if (pg_create_cells(g, ctx, smoke->n)) pg_write_smoke_sets(g, ctx);
-            else g->smoke_src = 0;
+            if (pg_wait_frames_except(ctx, f, 1000000000ull) == VK_SUCCESS) {
+                if (pg_create_cells(g, ctx, smoke->n)) pg_write_smoke_sets(g, ctx);
+                else g->smoke_src = 0;
+            }
         }
         if (g->smoke_src == 2) pg_upload_cells(g, ctx, smoke, f);
         if (g->smoke_src != 0 && g->smoke_cell_buf) {
@@ -1366,7 +1393,10 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             mu->camV[0] = cam->vx; mu->camV[1] = cam->vy; mu->camV[2] = cam->vz; mu->camV[3] = cam->oy;
             mu->camW[0] = cam->wx; mu->camW[1] = cam->wy; mu->camW[2] = cam->wz; mu->camW[3] = cam->zr;
             mu->boxMin[0] = smoke->bmin[0]; mu->boxMin[1] = smoke->bmin[1];
-            mu->boxMin[2] = smoke->bmin[2]; mu->boxMin[3] = 3.0f;   /* sigma (extinction) */
+            mu->boxMin[2] = smoke->bmin[2];
+            mu->boxMin[3] = 6.0f;   /* sigma (extinction) — MUST match the SW
+                                     * raymarch's sigma (smoke_raymarch_sw) so the
+                                     * GPU preview and the headless captures agree */
             mu->boxMax[0] = smoke->bmax[0]; mu->boxMax[1] = smoke->bmax[1];
             mu->boxMax[2] = smoke->bmax[2]; mu->boxMax[3] = (float)fx->smoke.steps;
             mu->tint[0] = fx->smoke.r; mu->tint[1] = fx->smoke.g;
@@ -1554,11 +1584,13 @@ static inline bool preview_gpu_sim_step(PreviewGpu* restrict g, RendererContext*
     if (!g->ns_alloc || g->ns.n != s->n || s->solids_rev != g->ns_solids_rev) {
         /* (re)alloc for this grid / rebuild after a scene change (masks are
          * re-uploaded inside nsgpu_alloc). One-shot submits here are safe:
-         * called before renderer_begin_frame — but the PREVIOUS frames may
-         * still be executing the smoke pass reading ns.buf[3], so wait for
-         * all in-flight fences before destroying/recreating the buffers. */
-        vkWaitForFences(ctx->device, VK_MAX_FRAMES_IN_FLIGHT, ctx->in_flight_fences,
-                        VK_TRUE, UINT64_MAX);
+         * called before renderer_begin_frame — but previous frames may still
+         * be executing the smoke pass reading ns.buf[3]. Use vkDeviceWaitIdle,
+         * NOT vkWaitForFences: if begin_frame is currently failing (swapchain
+         * out of date), the current slot's fence was reset and never
+         * re-signaled, and waiting on it would hang forever (fence waits are
+         * only safe inside the frame via pg_wait_frames_except). */
+        vkDeviceWaitIdle(ctx->device);
         if (!nsgpu_alloc(&g->ns, s->n, s, nv, g->ns_alloc && g->ns.n == s->n)) {
             WOOL_ERR("[wool] nsgpu_alloc(%u) failed — NS sim falls back to CPU\n", s->n);
             return false;
