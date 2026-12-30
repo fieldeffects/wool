@@ -887,10 +887,11 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
                 WOOL_ZONE("smoke_step");
                 const float rate = effect_smoke_emission_at(&ed->fx, &ed->play);
                 const float br = effect_blast_radius_at(&ed->fx, &ed->play);
-                /* inject where the fireball IS — follows the rise curve, so
-                 * the smoke column grows into the mushroom stem */
+                /* inject at a FIXED base — following the rise curve splits the
+                 * smoke into a lower puff (sunk origin) + a higher risen
+                 * column: the "doubling". The stem comes from buoyancy. */
                 const float org[3] = { ed->play.ox, ed->play.oy,
-                                       ed->play.oz + 0.5f + effect_blast_rise_at(&ed->fx, &ed->play) };
+                                       ed->play.oz + 0.5f };
                 const float er = 0.8f + br * 0.10f;   /* NARROW stem injection */
                 if (rate > 0.0f)
                     smoke_inject(&ed->smoke, org, er, rate, dt, 1.5f);   /* gentle initial puff; buoyancy owns the rise */
@@ -1012,7 +1013,7 @@ static inline void wool_seek(Wool* restrict ed, float t) {
             const float br = effect_blast_radius_at(&ed->fx, &ed->play);
             if (rate > 0.0f) {
                 const float org[3] = { ed->play.ox, ed->play.oy,
-                                       ed->play.oz + 0.5f + effect_blast_rise_at(&ed->fx, &ed->play) };
+                                       ed->play.oz + 0.5f };   /* fixed base, same as the live step */
                 smoke_inject(&ed->smoke, org, 0.8f + br * 0.10f, rate, sdt, 1.5f);
             }
             smoke_step(&ed->smoke, &ed->fx.smoke, sdt, &ed->noise);

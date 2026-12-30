@@ -474,6 +474,10 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         ed.sc_terrain->repaint = true;
     }
     effect_defaults(&ed.fx);
+    {   /* WOOL_LOAD=<path> renders a saved effect table instead of the defaults */
+        const char* env = getenv("WOOL_LOAD");
+        if (env && env[0]) wool_fx_load(&ed, env);
+    }
     /* WOOL_HEADLESS_FULLFX=1 keeps the full nuke lifetimes (for late-frame
      * captures); the default run clamps them so the expire + smoke-fade
      * checks complete inside the 200-frame budget */
