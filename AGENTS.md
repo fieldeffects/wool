@@ -242,3 +242,21 @@ run `make_prop` once to author `assets/prop/crystal.manifold`.
   loader PR should adopt the same convention so saved effects match.
 - Effect file naming/discovery beyond `WOOL_EFFECT`/`WOOL_LOAD` (a picker
   list) — deferred.
+
+---
+
+## 6. Version control and attribution (copied from loom's AGENTS.md §14–15)
+
+- All read-only git operations are always allowed — run them without asking.
+- All other version control actions (commit, push, merge, rebase, stash,
+  reset, clean, tag creation, branch changes, etc.) only by explicit
+  request.
+- Feature branches are short-lived: when a feature is developed on a
+  dedicated branch, rebase it onto the target branch first, then merge, then
+  delete the branch — only the main branch survives (main in wool, master in
+  loom, main in field/).
+- NEVER add `Co-authored-by:`, `Signed-off-by:`, or any AI attribution
+  trailers to commit messages, pull request descriptions, or issues.
+- NEVER modify `git config` (`user.name` or `user.email`) and NEVER pass
+  `--author` when running `git commit`.
+- All commits and PRs must be attributed solely to the local Git user.

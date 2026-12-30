@@ -217,6 +217,15 @@ endif()
 # style like the field library itself.
 add_executable(wool main.c)
 
+# nanosvg — vendored single-header SVG rasterizer (the same public-domain
+# files as loom's third_party/nanosvg, copied verbatim, not a submodule), used
+# by src/svg_icon.h to rasterize the sidebar toggle icons from
+# assets/UI/icons/*.svg at the exact sprite size. SYSTEM include: third-party
+# headers stay exempt from the -Werror baseline (same policy as field/).
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/nanosvg/nanosvg.h")
+    target_include_directories(wool SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/third_party/nanosvg")
+endif()
+
 # Data-level tests (small TU — the fast iteration loop for the effect table,
 # curves, smoke tile and PLANE IO; visual checks live in `wool --headless`).
 add_executable(wool-tests tests/test_wool.c)
@@ -235,7 +244,13 @@ foreach(t wool wool-tests)
         target_compile_options(${t} PRIVATE /W4 /WX)
     endif()
     if(WIN32)
-        target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        # _CRT_SECURE_NO_WARNINGS: bounded CRT calls are intentional.
+        # _CRT_NONSTDC_NO_DEPRECATE: submodule headers reached through quoted
+        # relative includes (field/field_s7.h via envelope.h) call POSIX
+        # strdup, which the UCRT marks deprecated — a hard error under
+        # -Werror with clang. Submodules are consumed read-only, so silence
+        # it host-side (same philosophy as cmake/msvc_compat.h).
+        target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
     endif()
 endforeach()
 

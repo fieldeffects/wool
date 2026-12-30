@@ -5,8 +5,7 @@
  * Owns the FIXED orthographic isometric view (yaw 0, fit zoom, centred pan —
  * the identical projection math to loom's editor/viewport.h, VP_HS/VP_VS/
  * VP_ES shared via src/geom.h) and paints the viewport chrome into the
- * field layers: background, the z=0 ground grid, the hover cross, and the
- * effect-origin marker.
+ * field layers: background and the z=0 ground grid.
  *
  * The SCENE itself (extracted meshes + effect overlay) is drawn either on the
  * GPU (src/preview_gpu.h, composited between NG and FG like loom's mesh
@@ -33,15 +32,10 @@
  * a UI hex here. */
 static uint32_t vp_col_background = 0x141A1FFF;  /* pal-editor-bg */
 static uint32_t vp_col_grid       = 0x2E3C43FF;  /* pal-grid (major lines) */
-static uint32_t vp_col_highlight    = 0xC3E88DFF;  /* pal-green (hover + origin) */
-static uint32_t vp_col_marker       = 0x009688FF;  /* pal-accent */
 
-static inline void wool_viewport_set_palette(uint32_t background, uint32_t grid,
-                                             uint32_t highlight, uint32_t marker) {
+static inline void wool_viewport_set_palette(uint32_t background, uint32_t grid) {
     vp_col_background = background;
     vp_col_grid = grid;
-    vp_col_highlight = highlight;
-    vp_col_marker = marker;
 }
 
 /** @brief Extension data for wool viewport entities. */
@@ -51,18 +45,6 @@ typedef struct WoolViewport {
     float pan_x, pan_y;
     float reserved_left;  ///< left panel column width (scene centres right of it)
     int32_t bx0, by0, bz0, bx1, by1, bz1;   ///< scene bounds (grid extent)
-    /* hover cross */
-    float hover_x, hover_y, hover_z;
-    bool  hover_valid;
-    uint32_t hover_px_l, hover_px_t, hover_px_r, hover_px_b;
-    bool  hover_px_valid;
-    /* effect origin marker (last trigger point; cleared when the effect
-     * expires) — pixel bounds tracked so the marker can be ERASED on the TL
-     * layer instead of persisting forever */
-    float org_x, org_y, org_z;
-    bool  org_valid;
-    uint32_t org_px_l, org_px_t, org_px_r, org_px_b;
-    bool  org_px_valid;
     /* full-redraw signature (scene revision + view) so plain mouse movement
      * does not cost a fullscreen NG rebuild */
     bool     sig_valid;
@@ -269,82 +251,6 @@ static inline void wool_viewport_draw(Entity* restrict entity) {
             wool_viewport_mesh_sw(layer, b, &vt);
     }
 
-    /* hover cross + effect-origin diamond into TL (above any FG overlays) */
-    { WOOL_ZONE("vp:markers");
-    Frame* hlayer = field->layer[TL];
-    if (ext->hover_px_valid) {
-        const ltrb32u old = { ext->hover_px_l, ext->hover_px_t, ext->hover_px_r, ext->hover_px_b };
-        field_draw_ltrb_f(hlayer, &old, 0);
-        ext->hover_px_valid = false;
-    }
-    if (ext->org_px_valid) {
-        const ltrb32u old = { ext->org_px_l, ext->org_px_t, ext->org_px_r, ext->org_px_b };
-        field_draw_ltrb_f(hlayer, &old, 0);
-        ext->org_px_valid = false;
-    }
-    if (ext->hover_valid) {
-        const float hx = ext->hover_x, hy = ext->hover_y, hz = ext->hover_z;
-        const float r = 0.8f;
-        float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
-        for (int axis = 0; axis < 3; ++axis) {
-            float ax0 = hx, ay0 = hy, az0 = hz, ax1 = hx, ay1 = hy, az1 = hz;
-            if (axis == 0) { ax0 -= r; ax1 += r; }
-            if (axis == 1) { ay0 -= r; ay1 += r; }
-            if (axis == 2) { az0 -= r; az1 += r; }
-            float sx0, sy0, sx1, sy1;
-            wool_viewport_project_t(&vt, ax0, ay0, az0, &sx0, &sy0);
-            wool_viewport_project_t(&vt, ax1, ay1, az1, &sx1, &sy1);
-            wool_viewport_draw_line(hlayer, b, sx0, sy0, sx1, sy1, vp_col_highlight);
-            if (fminf(sx0, sx1) < minx) minx = fminf(sx0, sx1);
-            if (fminf(sy0, sy1) < miny) miny = fminf(sy0, sy1);
-            if (fmaxf(sx0, sx1) > maxx) maxx = fmaxf(sx0, sx1);
-            if (fmaxf(sy0, sy1) > maxy) maxy = fmaxf(sy0, sy1);
-        }
-        int hl = (int)floorf(minx) - 1, ht = (int)floorf(miny) - 1;
-        int hr = (int)ceilf(maxx) + 1, hb = (int)ceilf(maxy) + 1;
-        if (hl < 0) hl = 0;
-        if (ht < 0) ht = 0;
-        if (hr >= (int)field->width)  hr = (int)field->width - 1;
-        if (hb >= (int)field->height) hb = (int)field->height - 1;
-        ext->hover_px_l = (uint32_t)hl;
-        ext->hover_px_t = (uint32_t)ht;
-        ext->hover_px_r = (uint32_t)hr;
-        ext->hover_px_b = (uint32_t)hb;
-        ext->hover_px_valid = true;
-    }
-    if (ext->org_valid) {
-        /* diamond at the effect origin */
-        const float ox = ext->org_x, oy = ext->org_y, oz = ext->org_z;
-        const float r = 1.2f;
-        const float p[5][3] = {
-            { ox - r, oy, oz }, { ox, oy - r, oz }, { ox + r, oy, oz },
-            { ox, oy + r, oz }, { ox - r, oy, oz },
-        };
-        float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
-        for (int i = 0; i < 4; ++i) {
-            float x0, y0, x1, y1;
-            wool_viewport_project_t(&vt, p[i][0], p[i][1], p[i][2], &x0, &y0);
-            wool_viewport_project_t(&vt, p[i + 1][0], p[i + 1][1], p[i + 1][2], &x1, &y1);
-            wool_viewport_draw_line(hlayer, b, x0, y0, x1, y1, vp_col_marker);
-            if (fminf(x0, x1) < minx) minx = fminf(x0, x1);
-            if (fminf(y0, y1) < miny) miny = fminf(y0, y1);
-            if (fmaxf(x0, x1) > maxx) maxx = fmaxf(x0, x1);
-            if (fmaxf(y0, y1) > maxy) maxy = fmaxf(y0, y1);
-        }
-        int hl = (int)floorf(minx) - 1, ht = (int)floorf(miny) - 1;
-        int hr = (int)ceilf(maxx) + 1, hb = (int)ceilf(maxy) + 1;
-        if (hl < 0) hl = 0;
-        if (ht < 0) ht = 0;
-        if (hr >= (int)field->width)  hr = (int)field->width - 1;
-        if (hb >= (int)field->height) hb = (int)field->height - 1;
-        ext->org_px_l = (uint32_t)hl;
-        ext->org_px_t = (uint32_t)ht;
-        ext->org_px_r = (uint32_t)hr;
-        ext->org_px_b = (uint32_t)hb;
-        ext->org_px_valid = true;
-    }
-    WOOL_ZONE_END(); }
-
     if (full) {
         const uint32_t self_n = (uint32_t)(entity->parent - field->node);
         for (uint32_t n = self_n + 1; n < field->nodes; ++n) {
@@ -369,27 +275,6 @@ static inline uint32_t wool_viewport_register(Field* field) {
     };
     wool_viewport_type = field_register_sector(&h);
     return wool_viewport_type;
-}
-
-static inline void wool_viewport_set_hover(Entity* restrict entity, bool valid,
-                                           float x, float y, float z) {
-    WoolViewport* ext =entity->extension;
-    const bool changed = valid != ext->hover_valid ||
-                         (valid && (ext->hover_x != x || ext->hover_y != y || ext->hover_z != z));
-    if (!changed) return;
-    ext->hover_valid = valid;
-    if (valid) { ext->hover_x = x; ext->hover_y = y; ext->hover_z = z; }
-    entity->repaint = true;
-    entity->parent->parent->repaint = true;
-}
-
-static inline void wool_viewport_set_origin(Entity* restrict entity, bool valid,
-                                            float x, float y, float z) {
-    WoolViewport* ext =entity->extension;
-    ext->org_valid = valid;
-    if (valid) { ext->org_x = x; ext->org_y = y; ext->org_z = z; }
-    entity->repaint = true;
-    entity->parent->parent->repaint = true;
 }
 
 /** @brief Inverse projection onto the horizontal plane at world height z. */

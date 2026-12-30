@@ -33,7 +33,15 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
-    #include <direct.h>
+    #include <windows.h>   /* DWORD, GetFileAttributesA (wf_is_dir) */
+    /* undef windows.h macros that collide with field.h enum names — this
+     * header can be the first include in a TU (tests), before field.h */
+    #undef near
+    #undef far
+    #undef TRANSPARENT
+    #undef OPAQUE
+    #undef ERROR
+    #include <direct.h>    /* _mkdir */
 #else
     #include <sys/stat.h>
 #endif

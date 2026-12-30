@@ -41,6 +41,7 @@
 #include "smoke.h"
 #include "viewport.h"
 #include "field/plugins/envelope.h"   /* ST_ENVELOPE curve widget (field plugin) */
+#include "svg_icon.h"                 /* SVG icon rasterizer (nanosvg) for the sidebar toggles */
 
 /** @brief Host-side binding between one envelope widget and one Effect curve.
  *         The field plugin owns the points (normalised) and the drag; the host
@@ -117,6 +118,44 @@ static const char wool_placeholder_scm[] = {
 static const char wool_init_scm[] = {
     #embed "init.scm"
     , 0
+};
+
+/* Sidebar toggle icons: the SVG sources from assets/UI/icons are #embed'ed,
+ * so the icons render even with no asset files on disk (the .svg files remain
+ * the source of truth — re-exporting an icon is a recompile). The host looks
+ * them up by basename ("mountain", "graph", …); see wool_icons_svg.
+ * mountain.svg + graph.svg are taken from loom's assets/ui/icons. */
+static const char wool_icon_mountain_svg[] = {
+    #embed "../assets/UI/icons/mountain.svg"
+    , 0
+};
+static const char wool_icon_light_svg[] = {
+    #embed "../assets/UI/icons/light.svg"
+    , 0
+};
+static const char wool_icon_blast_svg[] = {
+    #embed "../assets/UI/icons/blast.svg"
+    , 0
+};
+static const char wool_icon_sparks_svg[] = {
+    #embed "../assets/UI/icons/sparks.svg"
+    , 0
+};
+static const char wool_icon_smoke_svg[] = {
+    #embed "../assets/UI/icons/smoke.svg"
+    , 0
+};
+static const char wool_icon_graph_svg[] = {
+    #embed "../assets/UI/icons/graph.svg"
+    , 0
+};
+static const struct { const char* name; const char* data; } wool_icons_svg[] = {
+    { "mountain", wool_icon_mountain_svg },   /* SCENE toggle */
+    { "light",    wool_icon_light_svg    },
+    { "blast",    wool_icon_blast_svg    },
+    { "sparks",   wool_icon_sparks_svg   },
+    { "smoke",    wool_icon_smoke_svg    },
+    { "graph",    wool_icon_graph_svg    },   /* STATS toggle */
 };
 
 /* --- the app ------------------------------------------------------------------ */
@@ -308,9 +347,7 @@ static inline void wool_read_palette(Wool* restrict ed) {
     s7_scheme* s7 = ed->s7;
     wool_viewport_set_palette(
         wool_s7_color(s7, "pal-wool-bg", vp_col_background),
-        wool_s7_color(s7, "pal-grid",  vp_col_grid),
-        wool_s7_color(s7, "pal-green",  vp_col_highlight),
-        wool_s7_color(s7, "pal-accent", vp_col_marker));
+        wool_s7_color(s7, "pal-grid",  vp_col_grid));
     /* envelope widget colours: line AND points are pal-envelope (546E7A),
      * the border is pal-border — set through the plugin's colour API */
     const uint32_t col_env = wool_s7_color(s7, "pal-envelope", 0x546E7AFF);
@@ -319,7 +356,7 @@ static inline void wool_read_palette(Wool* restrict ed) {
         Node* node = &ed->field->node[n];
         for (uint32_t i = 0; i < node->entities; ++i) {
             Entity* e = &node->at[i];
-            if (e->type != wool_env_type) continue;
+            if ((uint32_t)e->type != wool_env_type) continue;
             field_env_set_colours(e, col_env, col_env, col_frame);
         }
     }
@@ -364,6 +401,128 @@ static inline void wool_env_changed(Entity* restrict e, void* user) {
     }
     b->c->n = (int)n;
     ++wool_viewport_fx_gen;
+}
+
+/* --- sidebar toggle icons ------------------------------------------------------- */
+
+static Sprite g_sb_spr[6];       ///< one 2-frame sprite per sidebar toggle
+static bool   g_sb_spr_ok[6];
+static bool   g_sb_spr_icon[6];
+
+/** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
+ *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG
+ *  (wool_icons_svg, #embed'ed; the on-disk assets/UI/icons/<name>.svg next to
+ *  the exe is the fallback), rasterized at exactly side×side so it fills the
+ *  frame with the icon's own proportions (the sprite is 2 px smaller than the
+ *  button and drawn centred in it). The glyph is tinted per frame — OFF with
+ *  tint_off (pal-icon-dim), ON with tint_on (pal-gray): the icons are
+ *  single-colour on transparent, so RGB is replaced by the tint, alpha kept —
+ *  blitted into BOTH frames. Last fallback: procedural filled circle in the
+ *  on-frame. */
+static void wool_sidebar_build_sprite(Sprite* restrict spr, bool* restrict icon_used,
+                                      const char* restrict icon_name, uint32_t side,
+                                      uint32_t tint_off, uint32_t tint_on) {
+    spr->data = (Frame*)calloc(2, sizeof(Frame));
+    spr->width = side;
+    spr->height = side;
+    spr->nframes = 2;
+    for (uint32_t f = 0; f < 2; ++f) {
+        Frame* fr = &spr->data[f];
+        field_frame_init(fr, side, side);
+        field_draw_ltrb_f(fr, &(ltrb32u){ 0, 0, side, side }, BUTTONS);
+        field_draw_ltrb_o(fr, &(ltrb32u){ 0, 0, side, side }, BORDER);
+    }
+    /* 1) embedded SVG (#embed'ed at compile time — works with no assets on disk) */
+    uint8_t* glyph = nullptr;
+    char used[256] = { 0 };
+    for (size_t i = 0; i < sizeof(wool_icons_svg) / sizeof(wool_icons_svg[0]); ++i)
+        if (strcmp(wool_icons_svg[i].name, icon_name) == 0) {
+            glyph = svg_icon_parse_rgba(wool_icons_svg[i].data, side);
+            if (glyph) snprintf(used, sizeof used, "embedded:%s.svg", icon_name);
+            break;
+        }
+    /* 2) on-disk SVG next to the executable (assets/ is copied there at build) */
+    if (!glyph) {
+        char exedir[1024];
+        wool_exe_dir(exedir, sizeof exedir);
+        char path[1200];
+        snprintf(path, sizeof path, "%sassets/UI/icons/%s.svg", exedir, icon_name);
+        glyph = svg_icon_load_rgba(path, side);
+        if (glyph) snprintf(used, sizeof used, "%s", path);
+    }
+    if (glyph) {
+        for (uint32_t f = 0; f < 2; ++f) {
+            const uint32_t tint = (f == 0 ? tint_off : tint_on) >> 8;   /* 0xRRGGBBAA -> rgb */
+            const uint32_t tr = (tint >> 16) & 0xFF, tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
+            for (uint32_t gy = 0; gy < side; ++gy)
+                for (uint32_t gx = 0; gx < side; ++gx) {
+                    const uint8_t* p = glyph + ((size_t)gy * side + gx) * 4;
+                    if (p[3])   /* tint: replace the icon's black rgb, keep its alpha */
+                        field_frame_set(&spr->data[f], gx, gy,
+                            (uint32_t)p[3] |
+                            ((uint32_t)tb << 8) |
+                            ((uint32_t)tg << 16) |
+                            ((uint32_t)tr << 24));
+                }
+        }
+        *icon_used = true;
+        WOOL_ERR("[wool] sidebar: icon %s -> %ux%u sprite, off tint %06x / on tint %06x\n",
+                 used[0] ? used : "?", side, side, tint_off >> 8, tint_on >> 8);
+        free(glyph);
+    } else {
+        const int32_t c = (int32_t)side / 2, r = (int32_t)side / 2 - 2;
+        for (int32_t dy = -r; dy <= r; ++dy)
+            for (int32_t dx = -r; dx <= r; ++dx)
+                if (dx * dx + dy * dy <= r * r)
+                    field_frame_set(&spr->data[1],
+                                    (uint32_t)(c + dx), (uint32_t)(c + dy), ACCENT);
+    }
+}
+
+/** @brief Attach one icon sprite per sidebar toggle (scene, light, blast,
+ *         sparks, smoke, stats). Call once after the init.scm handles are
+ *         read back and BEFORE the first frame is drawn — ST_SPRITE_CHECKBOX
+ *         dereferences the sprite in its draw handler, so it must never be
+ *         null once the entity exists. */
+static void wool_sidebar_attach_sprite(Wool* restrict ed) {
+    if (g_sb_spr_ok[0] || !ed->sb[0]) return;
+    const uint32_t sbw = wool_s7_uid(ed, "sidebar-width");
+    const uint32_t btn = sbw >= 4 ? sbw - 4 : 0;      /* the checkbox (button) side */
+    uint32_t side = btn >= 18 ? btn - 2 : btn;         /* icon = button - 2 px, centred on draw */
+    if (side < 8) side = 8;                          /* never leave the sprite null */
+    /* tints from the palette: ON = pal-gray (field enum GRAY), OFF (dimmed) =
+     * pal-icon-dim — read back from palette.scm */
+    const uint32_t tint_off = wool_s7_color(ed->s7, "pal-icon-dim", 0x3A4E58FFu);
+    const uint32_t tint_on = (uint32_t)GRAY;
+    /* one sprite per toggle, icon by name */
+    const struct { Entity* box; const char* icon; } icons[6] = {
+        { ed->sb[0], "mountain" },   /* SCENE */
+        { ed->sb[1], "light"    },
+        { ed->sb[2], "blast"    },
+        { ed->sb[3], "sparks"   },
+        { ed->sb[4], "smoke"    },
+        { ed->sb[5], "graph"    },   /* STATS */
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (!icons[i].box) continue;
+        wool_sidebar_build_sprite(&g_sb_spr[i], &g_sb_spr_icon[i],
+                                  icons[i].icon, side, tint_off, tint_on);
+        ((Checkbox*)icons[i].box->extension)->sprite = &g_sb_spr[i];
+        icons[i].box->repaint = true;
+        g_sb_spr_ok[i] = true;
+    }
+}
+
+static void wool_sidebar_free_sprite(void) {
+    for (int i = 0; i < 6; ++i) {
+        if (!g_sb_spr_ok[i]) continue;
+        for (uint32_t f = 0; f < g_sb_spr[i].nframes; ++f)
+            field_frame_flush(&g_sb_spr[i].data[f]);
+        free(g_sb_spr[i].data);
+        g_sb_spr[i].data = nullptr;
+        g_sb_spr_ok[i] = false;
+        g_sb_spr_icon[i] = false;
+    }
 }
 
 /* --- UI build ------------------------------------------------------------------ */
@@ -527,6 +686,9 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
         vext->pan_x = (float)colw * 0.5f;
         wool_viewport_set_size(ed->viewport, w, h);
     }
+
+    /* attach the icon sprites to the sidebar toggles (before the first draw) */
+    wool_sidebar_attach_sprite(ed);
 }
 
 /* --- scene build ---------------------------------------------------------------- */
@@ -612,7 +774,6 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
         memset(ed->smoke.density, 0, n3 * sizeof(float));
         memset(ed->smoke.vel, 0, n3 * 3 * sizeof(float));
     }
-    if (ed->viewport) wool_viewport_set_origin(ed->viewport, true, x, y, z);
     ++wool_viewport_fx_gen;
     WOOL_LOG("[wool] TRIGGER at (%.2f %.2f %.2f)\n", x, y, z);
 }
@@ -690,8 +851,6 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
     if (ed->play.t > maxlife + 0.05f) {
         ed->play.active = false;
         ed->point_count = 1;
-        /* the origin marker lives only while the effect plays */
-        if (ed->viewport) wool_viewport_set_origin(ed->viewport, false, 0.0f, 0.0f, 0.0f);
     }
     ++wool_viewport_fx_gen;
     /* the viewport redraws on fx_gen change, but field_draw_scene only visits
@@ -989,13 +1148,6 @@ static inline void wool_cursor_at(Wool* restrict ed, int fx, int fy) {
     Field* f = ed->field;
     if (f->drag || f->pressed) field_hit_test_drag(f, fx, fy);
     else field_hit_test(f, fx, fy);
-    if (ed->viewport && f->pressed != ed->viewport) {
-        WoolHit hit;
-        if (wool_pick_at(ed, fx, fy, &hit))
-            wool_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
-        else
-            wool_viewport_set_hover(ed->viewport, false, 0, 0, 0);
-    }
 }
 
 static inline void wool_handle_event(Wool* restrict ed, const SDL_Event* restrict e) {

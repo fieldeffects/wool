@@ -28,6 +28,16 @@
 #include <time.h>
 #if defined(_WIN32)
     #include <windows.h>
+    /* windows.h macros collide with field.h's enum names and locals:
+     * near/far (minwindef.h) and TRANSPARENT/OPAQUE/ERROR (wingdi.h).
+     * TUs may include this header before field.h, so undefining right
+     * after the include keeps both include orders safe (loom editor.h
+     * pattern). */
+    #undef near
+    #undef far
+    #undef TRANSPARENT
+    #undef OPAQUE
+    #undef ERROR
 #else
     #include <unistd.h>
 #endif

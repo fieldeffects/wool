@@ -417,6 +417,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
     if (ed.use_gpu) preview_gpu_destroy(&ed.gpu, &ed.renderer);
 #endif
     renderer_destroy(&ed.renderer);
+    wool_sidebar_free_sprite();
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     wmesh_free(&ed.world_mesh);
@@ -525,7 +526,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     /* drive frames imperatively: trigger at frame 10 at the viewport centre */
     const int cx = (int)(ed.viewport->bounds.l + ed.viewport->bounds.r) / 2;
     const int cy = (int)(ed.viewport->bounds.t + ed.viewport->bounds.b) / 2;
-    uint64_t mesh_px = 0, fx_px = 0, marker_px = 0;
+    uint64_t mesh_px = 0, fx_px = 0;
     float alpha30 = -1.0f;
     int ppm_peak = 0, ppm_smoke = 0;
     for (int frame = 0; frame < 200; ++frame) {   /* > smoke lifetime (3s) so the
@@ -551,7 +552,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             const uint32_t bg = vp_col_background;
             for (uint32_t i = 0; i < out.width * out.height; ++i) {
                 if (out.data[i] != bg && (out.data[i] & 0xFF) == 0xFF) ++cnt;
-                if (out.data[i] == vp_col_marker) ++marker_px;
             }
             if (frame == 30) { mesh_px = cnt; ppm_peak = wool_write_ppm(&out, "wool_headless.ppm"); }
             else { fx_px = cnt; ppm_smoke = wool_write_ppm(&out, "wool_headless_smoke.ppm"); }
@@ -567,8 +567,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
           ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
     CHECK(!ed.play.active, "effect expired after its lifetime");
-    CHECK(marker_px > 0, "origin marker drawn at the trigger point while playing (%llu px)",
-          (unsigned long long)marker_px);
     CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f at frame 30)", alpha30);
     CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
           ed.smoke_alpha);
@@ -583,23 +581,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         CHECK(!ed.smoke_alive && m1 <= WOOL_SMOKE_FADE_MASS,
               "smoke fades out after the effect ends (mass %.1f -> %.2f in %d steps, no cut)",
               m0, m1, guard);
-    }
-
-    /* the marker must be ERASED once the effect expired (regression: it used
-     * to persist on the TL layer forever after a click-trigger) */
-    {
-        ed.field->repaint = true;
-        field_new_frame(ed.field);
-        field_draw_scene(ed.field);
-        Frame out;
-        field_frame_init(&out, w, h);
-        field_composite(ed.field, &out, 0, 0);
-        uint64_t mark = 0;
-        for (uint32_t i = 0; i < out.width * out.height; ++i)
-            if (out.data[i] == vp_col_marker) ++mark;
-        CHECK(mark == 0, "origin marker erased after the effect expired (%llu px left)",
-              (unsigned long long)mark);
-        field_frame_flush(&out);
     }
 
     /* terrain toggle end-to-end: off -> empty scene, back on -> restored */
@@ -624,6 +605,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     if (ed.smoke_inited) smoke_free(&ed.smoke);
     free(ed.sparks);
     free(ed.zbuf);
+    wool_sidebar_free_sprite();
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     return rc;
