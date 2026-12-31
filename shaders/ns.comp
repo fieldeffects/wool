@@ -42,6 +42,29 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
  * GLSL forbids `shared` in nested scope. MASK reduces maxv, COMMIT reduces mass. */
 shared uint s_red[512];
 
+/* Workgroup reductions via ONE shared atomic (max / sum of uints — both
+ * commutative+associative, so the result is order-independent exactly like
+ * the old tree): 2 barriers total instead of the old 9-step shared loop.
+ * Measured motivation: at n=64 the COMMIT pass alone cost 0.49 ms/step of
+ * the 1.92 ms total, mostly those barriers ([perf] smoke_gpu_step,
+ * wool-debug.log). Shared-memory atomics are on-chip (the ~10 ms disaster
+ * was a per-cell GLOBAL atomic). All lanes MUST call these (they contain
+ * barrier()); every lane returns the same reduced value. */
+uint wg_reduce_max(uint v) {
+    if (gl_LocalInvocationIndex == 0) s_red[0] = 0u;
+    barrier();
+    atomicMax(s_red[0], v);
+    barrier();
+    return s_red[0];
+}
+uint wg_reduce_sum(uint v) {
+    if (gl_LocalInvocationIndex == 0) s_red[0] = 0u;
+    barrier();
+    atomicAdd(s_red[0], v);
+    barrier();
+    return s_red[0];
+}
+
 layout(set = 0, binding = 0)  buffer BufU { precise float u[]; };   /* (n+1)*n*n */
 layout(set = 0, binding = 1)  buffer BufV { precise float v[]; };   /* n*(n+1)*n */
 layout(set = 0, binding = 2)  buffer BufW { precise float w[]; };   /* n*n*(n+1) */
@@ -370,14 +393,8 @@ void main() {
             vmax = max(vmax, abs(w[wf(n, i, j, k + 1)]));
         }
 
-        uint lid = gl_LocalInvocationIndex;
-        s_red[lid] = floatBitsToUint(vmax);   /* vmax >= 0: uint order == float order */
-        barrier();
-        for (uint s = 256; s > 0; s >>= 1) {
-            if (lid < s) s_red[lid] = max(s_red[lid], s_red[lid + s]);
-            barrier();
-        }
-        if (lid == 0) atomicMax(stats.maxv, s_red[0]);
+        uint rmax = wg_reduce_max(floatBitsToUint(vmax));  /* vmax >= 0: uint order == float order */
+        if (gl_LocalInvocationIndex == 0) atomicMax(stats.maxv, rmax);
         if (!valid) return;
         precise float tb = tamb(float(k));
         bool act = solid[c] == 0u &&
@@ -428,14 +445,8 @@ void main() {
             cell[c].y = t;
         }
 
-        uint lid = gl_LocalInvocationIndex;
-        s_red[lid] = uint(clamp(d, 0.0, 255.0) * 256.0);
-        barrier();
-        for (uint s = 256; s > 0; s >>= 1) {
-            if (lid < s) s_red[lid] += s_red[lid + s];
-            barrier();
-        }
-        if (lid == 0) atomicAdd(stats.mass_q, s_red[0]);
+        uint rsum = wg_reduce_sum(uint(clamp(d, 0.0, 255.0) * 256.0));
+        if (gl_LocalInvocationIndex == 0) atomicAdd(stats.mass_q, rsum);
         return;
     }
 

@@ -725,20 +725,29 @@ static inline void ns_mask(SmokeTile* restrict s, const NsParams* restrict p) {
     s->maxv = maxv;
 }
 
-/** @brief Post-projection divergence residual: max over ALL cells of
- *         |div| in world units/s (faces outside the active set are exactly 0,
- *         so their divergence is exactly 0). The acceptance metric (< 1e-3 at
- *         the default iteration count) is measured from this. */
+/** @brief Post-projection divergence residual: max |div| in world units/s.
+ *         OPT: only the active box +/- 1 is scanned — a face is nonzero only
+ *         between two active cells (the scatter pass zeroes all others every
+ *         step), so divergence outside box+1 is exactly 0 and scanning the
+ *         full grid is wasted work (n=64: 262k -> ~box cells). The acceptance
+ *         metric (< 1e-3 at the default iteration count) is measured from this
+ *         and is unchanged in value. */
 static inline float ns_max_divergence(const SmokeTile* restrict s) {
     const uint32_t n = s->n;
     const float inv = s->cell > 1e-9f ? 1.0f / s->cell : 1.0f;
+    int x0 = s->box[0] - 1, y0 = s->box[1] - 1, z0 = s->box[2] - 1;
+    int x1 = s->box[3] + 1, y1 = s->box[4] + 1, z1 = s->box[5] + 1;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (z0 < 0) z0 = 0;
+    if (x1 > (int)n - 1) x1 = (int)n - 1;
+    if (y1 > (int)n - 1) y1 = (int)n - 1;
+    if (z1 > (int)n - 1) z1 = (int)n - 1;
     float m = 0.0f;
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const float d = (s->u[ns_uf(s, i + 1, j, k)] - s->u[ns_uf(s, i, j, k)])
-                              + (s->v[ns_vf(s, i, j + 1, k)] - s->v[ns_vf(s, i, j, k)])
-                              + (s->w[ns_wf(s, i, j, k + 1)] - s->w[ns_wf(s, i, j, k)]);
+    for (int k = z0; k <= z1; ++k)
+        for (int j = y0; j <= y1; ++j)
+            for (int i = x0; i <= x1; ++i) {
+                const float d = (s->u[ns_uf(s, (uint32_t)i + 1, (uint32_t)j, (uint32_t)k)] - s->u[ns_uf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)])
+                              + (s->v[ns_vf(s, (uint32_t)i, (uint32_t)j + 1, (uint32_t)k)] - s->v[ns_vf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)])
+                              + (s->w[ns_wf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k + 1)] - s->w[ns_wf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)]);
                 const float a = fabsf(d) * inv;
                 if (a > m) m = a;
             }
@@ -761,7 +770,6 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                            const NoiseVol* restrict nv) {
     const double t0 = ns_now_ms();
     const uint32_t n = s->n;
-    const size_t n3 = (size_t)n * n * n;
     const float dt = p->dt;
     const float inv_cell = p->inv_cell;
     const float h = p->cell;
@@ -780,13 +788,21 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
     const double tf0 = ns_now_ms();
 
     /* --- pass 1: gather cell-centered velocity + vorticity magnitude --------
-     * uc[c] = 0.5*(faces), frc[c] = omega (cell units), div[c] = |omega| */
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t c = smoke_idx(s, i, j, k);
-                if (empty || (int)i < dx0 || (int)i > dx1 || (int)j < dy0 ||
-                    (int)j > dy1 || (int)k < dz0 || (int)k > dz1 || !s->active[c]) {
+     * uc[c] = 0.5*(faces), frc[c] = omega (cell units), div[c] = |omega|
+     * OPT: the loop covers the dilated box EXTENDED BY ONE RING ([dx0-1..dx1+1]
+     * clamped — pass 2 reads div at i+-1 and the scatter pass reads uc2 at
+     * dx1+1, so the ring must be written as exact 0); inside [dx0..dx1] the
+     * real values are gathered. When empty, the dilated box is the full grid,
+     * so the all-zero reset behaviour is preserved. */
+    const int ex0 = dx0 > 0 ? dx0 - 1 : 0, ey0 = dy0 > 0 ? dy0 - 1 : 0, ez0 = dz0 > 0 ? dz0 - 1 : 0;
+    const int ex1 = dx1 + 1 < (int)n ? dx1 + 1 : (int)n - 1;
+    const int ey1 = dy1 + 1 < (int)n ? dy1 + 1 : (int)n - 1;
+    const int ez1 = dz1 + 1 < (int)n ? dz1 + 1 : (int)n - 1;
+    for (int k = ez0; k <= ez1; ++k)
+        for (int j = ey0; j <= ey1; ++j)
+            for (int i = ex0; i <= ex1; ++i) {
+                const uint32_t c = smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
+                if (empty || i < dx0 || i > dx1 || j < dy0 || j > dy1 || k < dz0 || k > dz1 || !s->active[c]) {
                     s->uc[c * 3 + 0] = 0.0f; s->uc[c * 3 + 1] = 0.0f; s->uc[c * 3 + 2] = 0.0f;
                     s->frc[c * 3 + 0] = 0.0f; s->frc[c * 3 + 1] = 0.0f; s->frc[c * 3 + 2] = 0.0f;
                     s->div[c] = 0.0f;
@@ -799,9 +815,9 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 /* curl from the faces directly (cell units): w_y - v_z etc.
                  * Neighbour face indices are clamped to each array's dim
                  * (u: x in [0,n], y/z in [0,n-1]; v: y in [0,n]; w: z in [0,n]) */
-                const uint32_t jc = j + 1 < n ? j + 1 : n - 1;
-                const uint32_t kc = k + 1 < n ? k + 1 : n - 1;
-                const uint32_t ic = i + 1 < n ? i + 1 : n - 1;
+                const uint32_t jc = j + 1 < (int)n ? (uint32_t)j + 1 : n - 1;
+                const uint32_t kc = k + 1 < (int)n ? (uint32_t)k + 1 : n - 1;
+                const uint32_t ic = i + 1 < (int)n ? (uint32_t)i + 1 : n - 1;
                 const float wx = (s->w[ns_wf(s, i, jc, k)] - s->w[ns_wf(s, i, j, k)])
                                - (s->v[ns_vf(s, i, j, kc)] - s->v[ns_vf(s, i, j, k)]);
                 const float wy = (s->u[ns_uf(s, i, j, kc)] - s->u[ns_uf(s, i, j, k)])
@@ -811,20 +827,20 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 s->frc[c * 3 + 0] = wx; s->frc[c * 3 + 1] = wy; s->frc[c * 3 + 2] = wz;
                 s->div[c] = sqrtf(wx * wx + wy * wy + wz * wz);
             }
-    /* --- pass 2: forces — buoyancy + vorticity confinement -> uc += F*dt ---- */
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t c = smoke_idx(s, i, j, k);
-                if (empty || (int)i < dx0 || (int)i > dx1 || (int)j < dy0 ||
-                    (int)j > dy1 || (int)k < dz0 || (int)k > dz1 || !s->active[c]) continue;
+    /* --- pass 2: forces — buoyancy + vorticity confinement -> uc += F*dt ----
+     * (loop restricted to the dilated box like pass 1) */
+    for (int k = dz0; k <= dz1; ++k)
+        for (int j = dy0; j <= dy1; ++j)
+            for (int i = dx0; i <= dx1; ++i) {
+                const uint32_t c = smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
+                if (empty || !s->active[c]) continue;
                 /* buoyancy from temperature: hot rises, cool sinks */
                 float fz = p->buoyancy * p->temperature * (s->temp[c] - ns_tamb(p, k));
                 /* vorticity confinement: F = eps * h * (N x omega), N = grad|w|/|grad|w||
                  * (restores the small swirls the solver diffuses away) */
-                const int im = i > 0 ? (int)i - 1 : 0, ip = i + 1 < n ? (int)i + 1 : (int)n - 1;
-                const int jm = j > 0 ? (int)j - 1 : 0, jp = j + 1 < n ? (int)j + 1 : (int)n - 1;
-                const int km = k > 0 ? (int)k - 1 : 0, kp = k + 1 < n ? (int)k + 1 : (int)n - 1;
+                const int im = i > 0 ? i - 1 : 0, ip = i + 1 < (int)n ? i + 1 : (int)n - 1;
+                const int jm = j > 0 ? j - 1 : 0, jp = j + 1 < (int)n ? j + 1 : (int)n - 1;
+                const int km = k > 0 ? k - 1 : 0, kp = k + 1 < (int)n ? k + 1 : (int)n - 1;
                 const float gx = (s->div[smoke_idx(s, (uint32_t)ip, j, k)]
                                 - s->div[smoke_idx(s, (uint32_t)im, j, k)]) * 0.5f;
                 const float gy = (s->div[smoke_idx(s, i, (uint32_t)jp, k)]
@@ -883,15 +899,15 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 if (p->stick > 0.0f) {
                     const float kt = 1.0f - p->stick;
                     if ((i > 0 && s->solid[smoke_idx(s, i - 1, j, k)]) ||
-                        (i + 1 < n && s->solid[smoke_idx(s, i + 1, j, k)])) {
+                        (i + 1 < (int)n && s->solid[smoke_idx(s, (uint32_t)i + 1, (uint32_t)j, (uint32_t)k)])) {
                         s->uc[c * 3 + 1] *= kt; s->uc[c * 3 + 2] *= kt;
                     }
                     if ((j > 0 && s->solid[smoke_idx(s, i, j - 1, k)]) ||
-                        (j + 1 < n && s->solid[smoke_idx(s, i, j + 1, k)])) {
+                        (j + 1 < (int)n && s->solid[smoke_idx(s, (uint32_t)i, (uint32_t)j + 1, (uint32_t)k)])) {
                         s->uc[c * 3 + 0] *= kt; s->uc[c * 3 + 2] *= kt;
                     }
                     if ((k > 0 && s->solid[smoke_idx(s, i, j, k - 1)]) ||
-                        (k + 1 < n && s->solid[smoke_idx(s, i, j, k + 1)])) {
+                        (k + 1 < (int)n && s->solid[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k + 1)])) {
                         s->uc[c * 3 + 0] *= kt; s->uc[c * 3 + 1] *= kt;
                     }
                 }
@@ -922,12 +938,13 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
      * (clamping would duplicate border mass — the v1 bug). Velocity never
      * flows out the top for the backtrace (clamped there = no inflow). */
     const float n1f = (float)(n - 1);
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t c = smoke_idx(s, i, j, k);
-                if (empty || (int)i < dx0 || (int)i > dx1 || (int)j < dy0 ||
-                    (int)j > dy1 || (int)k < dz0 || (int)k > dz1) {
+    /* same one-ring-extended box as pass 1: the scatter pass reads uc2 at
+     * dx1+1/dy1+1/dz1+1, which must be exact 0 outside the dilated box */
+    for (int k = ez0; k <= ez1; ++k)
+        for (int j = ey0; j <= ey1; ++j)
+            for (int i = ex0; i <= ex1; ++i) {
+                const uint32_t c = smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
+                if (empty || i < dx0 || i > dx1 || j < dy0 || j > dy1 || k < dz0 || k > dz1) {
                     s->uc2[c * 3 + 0] = 0.0f; s->uc2[c * 3 + 1] = 0.0f; s->uc2[c * 3 + 2] = 0.0f;
                     continue;
                 }
@@ -1025,15 +1042,26 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
             }
     const double tf2 = ns_now_ms();
 
-    /* --- pass 6: divergence -------------------------------------------------- */
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t c = smoke_idx(s, i, j, k);
+    /* --- pass 6: divergence --------------------------------------------------
+     * OPT: only the active box +/- 1 is scanned — the Jacobi solve (pass 7)
+     * reads div only there, and pass 1 already zeroes div over the whole grid
+     * each step, so cells outside box+1 keep their exact 0. At n=64 with a
+     * small cloud (box ~30^3) this cuts the pass from 262k to ~35k cells
+     * (measured in [perf] smoke_step). */
+    int jx0 = s->box[0] - 1, jy0 = s->box[1] - 1, jz0 = s->box[2] - 1;
+    int jx1 = s->box[3] + 1, jy1 = s->box[4] + 1, jz1 = s->box[5] + 1;
+    if (jx0 < 0) jx0 = 0; if (jy0 < 0) jy0 = 0; if (jz0 < 0) jz0 = 0;
+    if (jx1 > (int)n - 1) jx1 = (int)n - 1;
+    if (jy1 > (int)n - 1) jy1 = (int)n - 1;
+    if (jz1 > (int)n - 1) jz1 = (int)n - 1;
+    for (int k = empty ? 0 : jz0; k <= (empty ? -1 : jz1); ++k)
+        for (int j = empty ? 0 : jy0; j <= (empty ? -1 : jy1); ++j)
+            for (int i = empty ? 0 : jx0; i <= (empty ? -1 : jx1); ++i) {
+                const uint32_t c = smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
                 if (!s->active[c]) { s->div[c] = 0.0f; continue; }
-                s->div[c] = (s->u[ns_uf(s, i + 1, j, k)] - s->u[ns_uf(s, i, j, k)])
-                           + (s->v[ns_vf(s, i, j + 1, k)] - s->v[ns_vf(s, i, j, k)])
-                           + (s->w[ns_wf(s, i, j, k + 1)] - s->w[ns_wf(s, i, j, k)]);
+                s->div[c] = (s->u[ns_uf(s, (uint32_t)i + 1, (uint32_t)j, (uint32_t)k)] - s->u[ns_uf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)])
+                           + (s->v[ns_vf(s, (uint32_t)i, (uint32_t)j + 1, (uint32_t)k)] - s->v[ns_vf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)])
+                           + (s->w[ns_wf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k + 1)] - s->w[ns_wf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)]);
             }
     /* --- pass 7: Jacobi pressure solve (fixed iters, warm-started, ping-pong) --
      * p_new = (sum of 6 neighbor pressures - h*div) / 6, where a solid,
@@ -1044,16 +1072,10 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
     float* pa = s->pa;
     float* pb = s->pb;
     const uint32_t iters = p->iterations ? p->iterations : 30;
-    /* Jacobi over the active box +/- 1 (cells further out are never read by
-     * the gradient pass, so their pressure value is irrelevant — the GPU path
-     * zeroes them, the CPU path leaves them; the parity test compares only
-     * u/v/w/density/temp, so this is bitwise-safe) */
-    int jx0 = s->box[0] - 1, jy0 = s->box[1] - 1, jz0 = s->box[2] - 1;
-    int jx1 = s->box[3] + 1, jy1 = s->box[4] + 1, jz1 = s->box[5] + 1;
-    if (jx0 < 0) jx0 = 0; if (jy0 < 0) jy0 = 0; if (jz0 < 0) jz0 = 0;
-    if (jx1 > (int)n - 1) jx1 = (int)n - 1;
-    if (jy1 > (int)n - 1) jy1 = (int)n - 1;
-    if (jz1 > (int)n - 1) jz1 = (int)n - 1;
+    /* Jacobi over the active box +/- 1 (jx0..jz1 computed in pass 6 above;
+     * cells further out are never read by the gradient pass, so their pressure
+     * value is irrelevant — the GPU path zeroes them, the CPU path leaves them;
+     * the parity test compares only u/v/w/density/temp, so this is bitwise-safe) */
     for (uint32_t it = 0; it < iters; ++it) {
         for (int k = empty ? 0 : jz0; k <= (empty ? -1 : jz1); ++k)
             for (int j = empty ? 0 : jy0; j <= (empty ? -1 : jy1); ++j)
@@ -1078,52 +1100,63 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
         float* tmp = pa; pa = pb; pb = tmp;
     }
     /* pa now holds the latest pressure */
-    /* --- pass 8: subtract the pressure gradient on fluid faces -------------- */
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i <= n; ++i) {
-                const uint32_t f = ns_uf(s, i, j, k);
+    /* --- pass 8: subtract the pressure gradient on fluid faces ----------------
+     * OPT: only faces in the active box +/- 1 are visited. Faces outside that
+     * range are written as exact 0 by the scatter pass (pass 4) every step and
+     * never read again (play requires active cells, all inside the box), so
+     * skipping them is exact — at n=64 with a small cloud this cuts ~800k face
+     * visits to ~the box surface. */
+    const int ux1 = jx1 + 1 > (int)n ? (int)n : jx1 + 1;
+    const int vy1 = jy1 + 1 > (int)n ? (int)n : jy1 + 1;
+    const int wz1 = jz1 + 1 > (int)n ? (int)n : jz1 + 1;
+    for (int k = jz0; k <= jz1; ++k)
+        for (int j = jy0; j <= jy1; ++j)
+            for (int i = jx0; i <= ux1; ++i) {
+                const uint32_t f = ns_uf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
                 if (s->fsx[f]) { s->u[f] = 0.0f; continue; }
-                if (i == 0 || i == n) { s->u[f] = 0.0f; continue; }   /* closed sides */
-                const bool play = !empty && s->active[smoke_idx(s, i - 1, j, k)] &&
-                                  s->active[smoke_idx(s, i, j, k)];
+                if (i == 0 || i == (int)n) { s->u[f] = 0.0f; continue; }   /* closed sides */
+                const bool play = !empty && s->active[smoke_idx(s, (uint32_t)i - 1, (uint32_t)j, (uint32_t)k)] &&
+                                  s->active[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)];
                 if (!play) { s->u[f] = 0.0f; continue; }
-                s->u[f] -= (pa[smoke_idx(s, i, j, k)] - pa[smoke_idx(s, i - 1, j, k)]) * inv_cell;
+                s->u[f] -= (pa[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)] - pa[smoke_idx(s, (uint32_t)i - 1, (uint32_t)j, (uint32_t)k)]) * inv_cell;
             }
-    for (uint32_t k = 0; k < n; ++k)
-        for (uint32_t j = 0; j <= n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t f = ns_vf(s, i, j, k);
+    for (int k = jz0; k <= jz1; ++k)
+        for (int j = jy0; j <= vy1; ++j)
+            for (int i = jx0; i <= jx1; ++i) {
+                const uint32_t f = ns_vf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
                 if (s->fsy[f]) { s->v[f] = 0.0f; continue; }
-                if (j == 0 || j == n) { s->v[f] = 0.0f; continue; }
-                const bool play = !empty && s->active[smoke_idx(s, i, j - 1, k)] &&
-                                  s->active[smoke_idx(s, i, j, k)];
+                if (j == 0 || j == (int)n) { s->v[f] = 0.0f; continue; }
+                const bool play = !empty && s->active[smoke_idx(s, (uint32_t)i, (uint32_t)j - 1, (uint32_t)k)] &&
+                                  s->active[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)];
                 if (!play) { s->v[f] = 0.0f; continue; }
-                s->v[f] -= (pa[smoke_idx(s, i, j, k)] - pa[smoke_idx(s, i, j - 1, k)]) * inv_cell;
+                s->v[f] -= (pa[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)] - pa[smoke_idx(s, (uint32_t)i, (uint32_t)j - 1, (uint32_t)k)]) * inv_cell;
             }
-    for (uint32_t k = 0; k <= n; ++k)
-        for (uint32_t j = 0; j < n; ++j)
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t f = ns_wf(s, i, j, k);
+    for (int k = jz0; k <= wz1; ++k)
+        for (int j = jy0; j <= jy1; ++j)
+            for (int i = jx0; i <= jx1; ++i) {
+                const uint32_t f = ns_wf(s, (uint32_t)i, (uint32_t)j, (uint32_t)k);
                 if (s->fsz[f]) { s->w[f] = 0.0f; continue; }
                 if (k == 0) { s->w[f] = 0.0f; continue; }
-                if (k == n) continue;   /* open top: Neumann ghost -> gradient term is 0,
-                                         * the scattered outflow velocity survives */
-                const bool play = !empty && s->active[smoke_idx(s, i, j, k - 1)] &&
-                                  s->active[smoke_idx(s, i, j, k)];
+                if (k == (int)n) continue;   /* open top: Neumann ghost -> gradient term is 0,
+                                             * the scattered outflow velocity survives */
+                const bool play = !empty && s->active[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k - 1)] &&
+                                  s->active[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)];
                 if (!play) { s->w[f] = 0.0f; continue; }
-                s->w[f] -= (pa[smoke_idx(s, i, j, k)] - pa[smoke_idx(s, i, j, k - 1)]) * inv_cell;
+                s->w[f] -= (pa[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k)] - pa[smoke_idx(s, (uint32_t)i, (uint32_t)j, (uint32_t)k - 1)]) * inv_cell;
             }
     const double tf3 = ns_now_ms();
 
-    /* --- pass 9: commit — dissipate, relax temp to ambient, zero solids ----- */
+    /* --- pass 9: commit — dissipate, relax temp to ambient, zero solids -----
+     * OPT: the debug pre-commit mass sum is fused into this loop (it already
+     * visits every cell) instead of a separate full-grid read pass. */
     const float keep = fmaxf(0.0f, 1.0f - p->dissipation * dt);
-    { double ms = 0.0; for (size_t i = 0; i < n3; ++i) ms += (double)s->sd[i]; s->dbg_presd = ms; }
+    double ms = 0.0;
     for (uint32_t k = 0; k < n; ++k)
         for (uint32_t j = 0; j < n; ++j)
             for (uint32_t i = 0; i < n; ++i) {
                 const uint32_t c = smoke_idx(s, i, j, k);
                 const float tamb = ns_tamb(p, k);
+                ms += (double)s->sd[c];
                 float d = s->sd[c] * keep;
                 float t = tamb + (s->st[c] - tamb) * keep;
                 /* COOLING: extra temperature relaxation toward ambient on top of
@@ -1161,6 +1194,7 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 s->density[c] = d;
                 s->temp[c] = t;
             }
+    s->dbg_presd = ms;
     /* no-through again after the gradient step: solid faces stay exactly 0 */
     ns_boundary(s);
     ++s->rev;
