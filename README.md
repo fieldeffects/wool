@@ -122,7 +122,10 @@ solver keys: `(mode mushroom) (hot …) (obstacles 1) (iterations 60)
         (obstacles 1)          ; terrain coupling on/off
         (mode burst)           ; burst | plume | mushroom
         (perturb 0.2)          ; injection noise amplitude (RT seeding)
-        (perturb-seed 20260130)))
+        (perturb-seed 20260130)
+        (turb 0.2)             ; per-step curl-of-noise stir (late-phase symmetry breaker)
+        (erode 0.1)            ; noise-shaped density erosion (late-phase filaments)
+        (wind 0 0 0)))        ; ambient wind (world units/s)
  ;; (scale …) on smoke and (cr/cg/cb …) on light are also optional keys
  ;; (defaults 1 / flat 1) — same version-1 rule. (blast …) / (sparks …)
  ;; blocks in old files are ignored (those layers were removed).

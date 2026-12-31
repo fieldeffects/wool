@@ -94,6 +94,10 @@ layout(set = 0, binding = 18) buffer Params {
     precise float p_emit_phase;
     precise float p_perturb;
     uint p_perturb_seed;
+    uint p_turb_seed;      /* tile seed — offsets the turbulence sampler */
+    precise float p_turb;         /* per-step curl-of-noise stir amplitude */
+    precise float p_erode;        /* per-step noise-shaped density erosion */
+    precise float p_wind_x, p_wind_y, p_wind_z;   /* ambient wind (world units/s) */
     precise float p_bmin_x;
     precise float p_bmin_y;
     precise float p_bmin_z;
@@ -227,6 +231,20 @@ uint hash3(int x, int y, int z, uint seed) {
     uint h = uint(x) * 0x9E3779B1u ^ uint(y) * 0x85EBCA77u ^ uint(z) * 0xC2B2AE3Du ^ seed * 0x27D4EB2Fu;
     h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
     return h;
+}
+
+/* turbulence sampler — mirror of ns_turb_sample in src/smoke.h: seed-derived
+ * offset with hash constants 11..19 (decorrelated from the perturb offset
+ * 1..9), fract wrap, then the same manual trilinear as noise_tri */
+precise float turb_noise(precise float lx, precise float ly, precise float lz, uint seed) {
+    uint nn = textureSize(noiseTex, 0).x;
+    precise float ox = float(hash3(11, 12, 13, seed) >> 8) * (1.0 / 16777216.0);
+    precise float oy = float(hash3(14, 15, 16, seed) >> 8) * (1.0 / 16777216.0);
+    precise float oz = float(hash3(17, 18, 19, seed) >> 8) * (1.0 / 16777216.0);
+    lx = lx + ox; lx -= floor(lx);
+    ly = ly + oy; ly -= floor(ly);
+    lz = lz + oz; lz -= floor(lz);
+    return noise_tri(vec3(lx, ly, lz), nn);
 }
 
 /* dilated box from stats (mirror of ns_step's dbox) */
@@ -385,6 +403,19 @@ void main() {
         if (valid) {
             d = cell2[c].x * keep;
             t = tb + (cell2[c].y - tb) * keep;
+            /* erosion (mirror of CPU pass 9): noise-shaped removal ∝ d, so thin
+             * regions vanish first — late-phase filaments. COST: 1 noise tap
+             * per cell with d>0 per step */
+            if (P.p_erode > 0.0 && d > 0.0) {
+                /* COARSE band (l*0.25 -> ~4-cell filaments) */
+                precise float inv_n = 0.25 / float(n);
+                precise float n0 = turb_noise((float(i) + 0.5) * inv_n,
+                                              (float(j) + 0.5) * inv_n,
+                                              (float(k) + 0.5) * inv_n, P.p_turb_seed);
+                /* removal only — mirror of the CPU commit */
+                d -= P.p_erode * max(n0 - 0.5, 0.0) * 2.0 * d * P.p_dt * 8.0;
+                if (d < 0.0) d = 0.0;
+            }
             if (solid[c] != 0u) { d = 0.0; t = tb; }
             cell[c].x = d;
             cell[c].y = t;
@@ -462,6 +493,24 @@ void main() {
             } else {
                 uc[c * 3 + 2] += fz * P.p_dt;
             }
+            /* turbulence: divergence-free 2D stir of the noise volume (mirror
+             * of CPU pass 2). COST: 4 trilinear noise taps per active cell/step */
+            if (P.p_turb > 0.0) {
+                /* COARSE band: gradient over 8 cells (e = 4*inv_n) */
+                precise float inv_n = 1.0 / float(n);
+                precise float lx = (float(i) + 0.5) * inv_n;
+                precise float ly = (float(j) + 0.5) * inv_n;
+                precise float lz = (float(k) + 0.5) * inv_n;
+                precise float e = 4.0 * inv_n;
+                precise float gx = turb_noise(lx + e, ly, lz, P.p_turb_seed)
+                                 - turb_noise(lx - e, ly, lz, P.p_turb_seed);
+                precise float gy = turb_noise(lx, ly + e, lz, P.p_turb_seed)
+                                 - turb_noise(lx, ly - e, lz, P.p_turb_seed);
+                precise float ca = 30.0 * P.p_inv_cell * P.p_turb;
+                uc[c * 3 + 0] += gy * 0.7 * ca * P.p_dt;
+                uc[c * 3 + 1] += -gx * 0.7 * ca * P.p_dt;
+                uc[c * 3 + 2] += (gx * 0.3 - gy * 0.3) * ca * P.p_dt;
+            }
             precise float vcap = 0.45 * P.p_cell / P.p_dt;
             uc[c * 3 + 0] = clamp(uc[c * 3 + 0], -vcap, vcap);
             uc[c * 3 + 1] = clamp(uc[c * 3 + 1], -vcap, vcap);
@@ -475,8 +524,10 @@ void main() {
                 return;
             }
             precise float n1 = float(n - 1);
+            /* ambient wind rides the backtrace (mirror of CPU pass 3) */
             precise vec3 p = vec3(float(i), float(j), float(k))
-                   - vec3(uc[c * 3 + 0], uc[c * 3 + 1], uc[c * 3 + 2]) * P.p_dt * P.p_inv_cell;
+                   - (vec3(uc[c * 3 + 0], uc[c * 3 + 1], uc[c * 3 + 2])
+                      + vec3(P.p_wind_x, P.p_wind_y, P.p_wind_z)) * P.p_dt * P.p_inv_cell;
             precise float bx = fold(p.x, n1);
             precise float by = fold(p.y, n1);
             precise float bz = p.z > n1 ? n1 : fold(p.z, n1);
@@ -493,7 +544,8 @@ void main() {
             }
             precise float n1 = float(n - 1);
             precise vec3 p = vec3(float(i), float(j), float(k))
-                   - vec3(uc[c * 3 + 0], uc[c * 3 + 1], uc[c * 3 + 2]) * P.p_dt * P.p_inv_cell;
+                   - (vec3(uc[c * 3 + 0], uc[c * 3 + 1], uc[c * 3 + 2])
+                      + vec3(P.p_wind_x, P.p_wind_y, P.p_wind_z)) * P.p_dt * P.p_inv_cell;
             precise float bx = fold(p.x, n1);
             precise float by = fold(p.y, n1);
             precise float bzraw = p.z;

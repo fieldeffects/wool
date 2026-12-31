@@ -374,6 +374,11 @@ typedef struct {
     float    emit_phase;  ///< normalised lifetime (mushroom: cap burst vs stem)
     float    perturb;     ///< injection noise amplitude (RT seeding)
     uint32_t perturb_seed;
+    uint32_t turb_seed;   ///< tile seed (the smoke SEED slider) — offsets the
+                          ///< turbulence sampler so SEED changes the stir pattern
+    float    turb;        ///< per-step curl-of-noise stir amplitude (late-phase symmetry breaker)
+    float    erode;       ///< per-step noise-shaped density erosion (late-phase filaments)
+    float    wind_x, wind_y, wind_z;   ///< ambient wind (world units/s), added at the advect backtrace
     float    bmin_x, bmin_y, bmin_z;   ///< tile world AABB min (emission in world coords)
     uint32_t pad[1];
 } NsParams;
@@ -443,6 +448,10 @@ static inline void ns_make_params(NsParams* restrict p, const SmokeTile* restric
     p->emit_phase = phase;
     p->perturb = fx->perturb;
     p->perturb_seed = fx->perturb_seed;
+    p->turb_seed = s->seed;
+    p->turb = fx->turb;
+    p->erode = fx->erode;
+    p->wind_x = fx->wind[0]; p->wind_y = fx->wind[1]; p->wind_z = fx->wind[2];
     p->bmin_x = s->bmin[0]; p->bmin_y = s->bmin[1]; p->bmin_z = s->bmin[2];
 }
 
@@ -559,6 +568,21 @@ static inline float ns_perturb_sample(const NoiseVol* restrict nv, float lx, flo
     const float ox = (float)(wf_hash3d(1, 2, 3, seed) >> 8) * (1.0f / 16777216.0f);
     const float oy = (float)(wf_hash3d(4, 5, 6, seed) >> 8) * (1.0f / 16777216.0f);
     const float oz = (float)(wf_hash3d(7, 8, 9, seed) >> 8) * (1.0f / 16777216.0f);
+    lx = lx + ox; lx -= floorf(lx);
+    ly = ly + oy; ly -= floorf(ly);
+    lz = lz + oz; lz -= floorf(lz);
+    return noisevol_sample(nv, lx, ly, lz);
+}
+
+/** @brief Turbulence sampler: same noise volume, DIFFERENT seed-derived offset
+ *         than ns_perturb_sample (hash constants 11..19 vs 1..9), so the
+ *         per-step stir is decorrelated from the injection perturbation.
+ *         Mirrored 1:1 in shaders/ns.comp (turb_noise). */
+static inline float ns_turb_sample(const NoiseVol* restrict nv, float lx, float ly, float lz,
+                                   uint32_t seed) {
+    const float ox = (float)(wf_hash3d(11, 12, 13, seed) >> 8) * (1.0f / 16777216.0f);
+    const float oy = (float)(wf_hash3d(14, 15, 16, seed) >> 8) * (1.0f / 16777216.0f);
+    const float oz = (float)(wf_hash3d(17, 18, 19, seed) >> 8) * (1.0f / 16777216.0f);
     lx = lx + ox; lx -= floorf(lx);
     ly = ly + oy; ly -= floorf(ly);
     lz = lz + oz; lz -= floorf(lz);
@@ -814,6 +838,31 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 } else {
                     s->uc[c * 3 + 2] += fz * dt;
                 }
+                /* turbulence: divergence-free 2D stir of the noise volume,
+                 * F ~ (dN/dy, -dN/dx, 0.3*(dN/dx - dN/dy)) * turb * 6 * inv_cell —
+                 * injects small-scale swirl EVERY step (the injection-time
+                 * perturb alone leaves the late phase smooth/symmetric).
+                 * COST: 4 trilinear noise taps per active cell per step.
+                 * Mirrored 1:1 in shaders/ns.comp FORCES_B. */
+                if (nv && p->turb > 0.0f) {
+                    /* COARSE band: gradient over 8 cells (e = 4*inv_n) — 1-cell
+                     * noise is killed by numerical diffusion within a step,
+                     * so the stir must live at several-cell scale to survive
+                     * the projection and read visually */
+                    const float inv_n = 1.0f / (float)n;
+                    const float lx = ((float)i + 0.5f) * inv_n;
+                    const float ly = ((float)j + 0.5f) * inv_n;
+                    const float lz = ((float)k + 0.5f) * inv_n;
+                    const float e = 4.0f * inv_n;
+                    const float gx = ns_turb_sample(nv, lx + e, ly, lz, p->turb_seed)
+                                   - ns_turb_sample(nv, lx - e, ly, lz, p->turb_seed);
+                    const float gy = ns_turb_sample(nv, lx, ly + e, lz, p->turb_seed)
+                                   - ns_turb_sample(nv, lx, ly - e, lz, p->turb_seed);
+                    const float ca = 30.0f * inv_cell * p->turb;
+                    s->uc[c * 3 + 0] += gy * 0.7f * ca * dt;
+                    s->uc[c * 3 + 1] += -gx * 0.7f * ca * dt;
+                    s->uc[c * 3 + 2] += (gx * 0.3f - gy * 0.3f) * ca * dt;
+                }
                 /* CFL clamp: |u| <= 0.45*cell/dt keeps the backtrace
                  * displacement <= 0.45 cells/step (stability + the fold in
                  * the advect passes is then a single reflection — mirrored
@@ -840,9 +889,11 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                     s->uc2[c * 3 + 0] = 0.0f; s->uc2[c * 3 + 1] = 0.0f; s->uc2[c * 3 + 2] = 0.0f;
                     continue;
                 }
-                const float bx = ns_fold((float)i - s->uc[c * 3 + 0] * dt * inv_cell, n1f);
-                const float by = ns_fold((float)j - s->uc[c * 3 + 1] * dt * inv_cell, n1f);
-                float bz = (float)k - s->uc[c * 3 + 2] * dt * inv_cell;
+                /* ambient wind rides the backtrace (zero extra cost): the
+                 * cloud drifts/shears with it instead of sitting symmetric */
+                const float bx = ns_fold((float)i - (s->uc[c * 3 + 0] + p->wind_x) * dt * inv_cell, n1f);
+                const float by = ns_fold((float)j - (s->uc[c * 3 + 1] + p->wind_y) * dt * inv_cell, n1f);
+                float bz = (float)k - (s->uc[c * 3 + 2] + p->wind_z) * dt * inv_cell;
                 if (bz > n1f) bz = n1f;                 /* no inflow through the open top */
                 else bz = ns_fold(bz, n1f);       /* reflect at the closed bottom */
                 s->uc2[c * 3 + 0] = ns_tri(s->uc, n, 3, 0, bx, by, bz);
@@ -916,9 +967,9 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                     s->sd[c] = 0.0f; s->st[c] = ns_tamb(p, k);
                     continue;
                 }
-                const float bx = ns_fold((float)i - s->uc[c * 3 + 0] * dt * inv_cell, n1f);
-                const float by = ns_fold((float)j - s->uc[c * 3 + 1] * dt * inv_cell, n1f);
-                const float bzraw = (float)k - s->uc[c * 3 + 2] * dt * inv_cell;
+                const float bx = ns_fold((float)i - (s->uc[c * 3 + 0] + p->wind_x) * dt * inv_cell, n1f);
+                const float by = ns_fold((float)j - (s->uc[c * 3 + 1] + p->wind_y) * dt * inv_cell, n1f);
+                const float bzraw = (float)k - (s->uc[c * 3 + 2] + p->wind_z) * dt * inv_cell;
                 if (bzraw > n1f) {
                     /* backtrace left through the open top: OUTFLOW — density
                      * sample is 0 (mass leaves; the only sink besides
@@ -1033,6 +1084,26 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 const float tamb = ns_tamb(p, k);
                 float d = s->sd[c] * keep;
                 float t = tamb + (s->st[c] - tamb) * keep;
+                /* erosion: noise-shaped density removal proportional to d, so
+                 * thin regions vanish first and the late cloud breaks into
+                 * filaments instead of one smooth symmetric blob. COST: 1
+                 * trilinear noise tap per cell with d>0 per step (the d>0
+                 * gate keeps the inactive region tap-free). Mirrored 1:1 in
+                 * shaders/ns.comp COMMIT. */
+                if (nv && p->erode > 0.0f && d > 0.0f) {
+                    /* COARSE band (l*0.25 -> ~4-cell features): 1-cell noise is
+                     * averaged away by the raymarch, so filaments must be several
+                     * cells wide to read */
+                    const float inv_n = 0.25f / (float)n;
+                    const float n0 = ns_turb_sample(nv, ((float)i + 0.5f) * inv_n,
+                                                    ((float)j + 0.5f) * inv_n,
+                                                    ((float)k + 0.5f) * inv_n, p->turb_seed);
+                    /* removal only (fmaxf keeps it <= 0): noise-shaped so
+                     * some regions erode much faster — thin areas vanish
+                     * first, the late cloud breaks into filaments */
+                    d -= p->erode * fmaxf(n0 - 0.5f, 0.0f) * 2.0f * d * dt * 8.0f;
+                    if (d < 0.0f) d = 0.0f;
+                }
                 /* NO DENSITY IN SOLIDS (bitwise test). Cells that were inactive
                  * at mask time but received advected mass inside the dilated box
                  * keep it — they go active on the next mask pass; only cells

@@ -3,7 +3,8 @@
  | effects-overlay carve-out, see AGENTS.md). Row map: 0 group label, 1 EN, 2
  | LIFE, 3..5 EMISSION curve, 6 BUOY, 7 DISS, 8 EXPAND, 9 SIZE, 10 GRID, 11
  | STEPS, 12 SEED, 13..15 R/G/B, then the NS solver block: 16 ITER, 17 VORT,
- | 18 TEMP, 19 OBST, 20 MODE, 21 PERT, 22 PSEED, 23 HOTEN, 24..26 HOT R/G/B.
+ | 18 TEMP, 19 OBST, 20 MODE, 21 PERT, 22 PSEED, 23 HOTEN, 24..26 HOT R/G/B,
+ | 27 TURB, 28 ERODE, 29..31 WIND X/Y/Z.
  | GRID/STEPS/SIZE/ITER are amounts (resolution, step count, cloud scale,
  | iteration count) -> ribbon sliders; MODE is an index -> ribbon;
  | the rest tune -> grip.
@@ -59,9 +60,20 @@
 (define sm-hotr-label-uid (encode-uid mt-smoke 0 pt-text 24))
 (define sm-hotg-label-uid (encode-uid mt-smoke 0 pt-text 25))
 (define sm-hotb-label-uid (encode-uid mt-smoke 0 pt-text 26))
+;; turbulence / erosion / wind (per-step forces — break the late-phase symmetry)
+(define sm-turb-uid   (encode-uid mt-smoke 0 pt-control 26))
+(define sm-turb-label-uid (encode-uid mt-smoke 0 pt-text 27))
+(define sm-erode-uid  (encode-uid mt-smoke 0 pt-control 27))
+(define sm-erode-label-uid (encode-uid mt-smoke 0 pt-text 28))
+(define sm-wx-uid     (encode-uid mt-smoke 0 pt-control 28))
+(define sm-wx-label-uid (encode-uid mt-smoke 0 pt-text 29))
+(define sm-wy-uid     (encode-uid mt-smoke 0 pt-control 29))
+(define sm-wy-label-uid (encode-uid mt-smoke 0 pt-text 30))
+(define sm-wz-uid     (encode-uid mt-smoke 0 pt-control 30))
+(define sm-wz-label-uid (encode-uid mt-smoke 0 pt-text 31))
 
 (define smoke-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define smoke-height (+ (ui-row 27) ui-row-h ui-pad))
+(define smoke-height (+ (ui-row 32) ui-row-h ui-pad))
 (define smoke-anchors ANCHOR_NONE)
 
 (define (smoke-descriptor)
@@ -72,18 +84,18 @@
       (list (ui-group-label smoke-id sm-title-uid "SMOKE" (ui-row 0)))
       (ui-toggle-label smoke-id sm-en-uid sm-en-label-uid "EN" ui-pad (ui-row 1) 1)
       (ui-label-slider smoke-id sm-life-label-uid sm-life-uid "LIFE" (ui-row 2)
-                       ui-slider-w 3.0 0.5 12 0.1 0.01)
+                       ui-slider-w 3.0 0.5 30 0.5 0.05)
       (list (ui-text smoke-id sm-emi-label-uid "EMI" ui-pad (ui-row 3) ui-label-w))
       (ui-curve smoke-id sm-emi-curve-uid (ui-row 3))
       (ui-label-slider smoke-id sm-buoy-label-uid sm-buoy-uid "BUOY" (ui-row 6)
-                       ui-slider-w 2.2 0 10 0.1 0.02)
+                       ui-slider-w 2.2 0 40 0.2 0.05)
       (ui-label-slider smoke-id sm-diss-label-uid sm-diss-uid "DISS" (ui-row 7)
-                       ui-slider-w 0.35 0 2 0.05 0.01)
+                       ui-slider-w 0.35 0 8 0.05 0.02)
       (ui-label-slider smoke-id sm-exp-label-uid sm-exp-uid "EXPAND" (ui-row 8)
-                       ui-slider-w 0.5 0 2 0.1 0.02)
+                       ui-slider-w 0.5 0 8 0.1 0.05)
       ;; SIZE is an amount (whole-cloud scale) -> ribbon
       (ui-ribbon-label-slider smoke-id sm-scale-label-uid sm-scale-uid "SIZE" (ui-row 9)
-                       ui-slider-w 1.0 0.25 4 0.25 0.01)
+                       ui-slider-w 1.0 0.25 8 0.25 0.05)
       ;; GRID (density resolution) and STEPS (raymarch steps) are amounts -> ribbon
       (ui-ribbon-label-slider smoke-id sm-grid-label-uid sm-grid-uid "GRID" (ui-row 10)
                        ui-slider-w 64 32 96 16 0)
@@ -101,16 +113,16 @@
       ;; MODE (0 burst, 1 plume, 2 mushroom) is an index -> ribbon; ITER is
       ;; an amount -> ribbon; the rest tune -> grip
       (ui-ribbon-label-slider smoke-id sm-iter-label-uid sm-iter-uid "ITER" (ui-row 16)
-                       ui-slider-w 60 8 96 4 0)
+                       ui-slider-w 60 8 256 4 0)
       (ui-label-slider smoke-id sm-vort-label-uid sm-vort-uid "VORT" (ui-row 17)
-                       ui-slider-w 0.15 0 1 0.05 0.01)
+                       ui-slider-w 0.15 0 8 0.05 0.02)
       (ui-label-slider smoke-id sm-temp-label-uid sm-temp-uid "TEMP" (ui-row 18)
-                       ui-slider-w 1.0 0 4 0.1 0.02)
+                       ui-slider-w 1.0 0 16 0.25 0.05)
       (ui-toggle-label smoke-id sm-obst-uid sm-obst-label-uid "OBST" ui-pad (ui-row 19) 1)
       (ui-ribbon-label-slider smoke-id sm-mode-label-uid sm-mode-uid "MODE" (ui-row 20)
                        ui-slider-w 0 0 2 1 0)
       (ui-label-slider smoke-id sm-pert-label-uid sm-pert-uid "PERT" (ui-row 21)
-                       ui-slider-w 0.2 0 1 0.05 0.01)
+                       ui-slider-w 0.2 0 4 0.05 0.02)
       (ui-label-slider smoke-id sm-pseed-label-uid sm-pseed-uid "PSEED" (ui-row 22)
                        ui-slider-w 20260130 1 99999999 1 0)
       (ui-toggle-label smoke-id sm-hoten-uid sm-hoten-label-uid "HOT" ui-pad (ui-row 23) 0)
@@ -119,4 +131,15 @@
       (ui-label-slider smoke-id sm-hotg-label-uid sm-hotg-uid "HOTG" (ui-row 25)
                        ui-slider-w 0.9 0 1 0.05 0.01)
       (ui-label-slider smoke-id sm-hotb-label-uid sm-hotb-uid "HOTB" (ui-row 26)
-                       ui-slider-w 0.8 0 1 0.05 0.01))))
+                       ui-slider-w 0.8 0 1 0.05 0.01)
+      ;; TURB/ERODE/WIND tune the per-step forces -> grip sliders
+      (ui-label-slider smoke-id sm-turb-label-uid sm-turb-uid "TURB" (ui-row 27)
+                       ui-slider-w 0 0 8 0.05 0.02)
+      (ui-label-slider smoke-id sm-erode-label-uid sm-erode-uid "ERODE" (ui-row 28)
+                       ui-slider-w 0 0 4 0.05 0.02)
+      (ui-label-slider smoke-id sm-wx-label-uid sm-wx-uid "WX" (ui-row 29)
+                       ui-slider-w 0 -32 32 0.5 0.1)
+      (ui-label-slider smoke-id sm-wy-label-uid sm-wy-uid "WY" (ui-row 30)
+                       ui-slider-w 0 -32 32 0.5 0.1)
+      (ui-label-slider smoke-id sm-wz-label-uid sm-wz-uid "WZ" (ui-row 31)
+                       ui-slider-w 0 -32 32 0.5 0.1))))

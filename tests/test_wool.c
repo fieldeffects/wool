@@ -126,6 +126,11 @@ static void test_default_preset(void) {
     CHECK(a.smoke.perturb == 0.28f && a.smoke.perturb_seed == 20260207u,
           "preset perturb 0.28 / seed 20260207 (got %.9g / %u)",
           (double)a.smoke.perturb, a.smoke.perturb_seed);
+    CHECK(a.smoke.turb == 0.25f && a.smoke.erode == 0.12f &&
+          a.smoke.wind[0] == 0.6f && a.smoke.wind[1] == 0.3f && a.smoke.wind[2] == 0.0f,
+          "preset turb/erode/wind (got %.9g / %.9g / %.9g %.9g %.9g)",
+          (double)a.smoke.turb, (double)a.smoke.erode,
+          (double)a.smoke.wind[0], (double)a.smoke.wind[1], (double)a.smoke.wind[2]);
     /* round-trip: save the loaded preset, reload into fresh defaults, memcmp */
     wf_mkdir("test-save");
     CHECK(effect_save(&a, "test-save/preset.scm"), "effect_save wrote test-save/preset.scm");
@@ -491,6 +496,35 @@ static void test_ns(void) {
         CHECK(effect_load(&b, "test-save/v2keys.scm", s7), "effect_load read v2 keys");
         CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "v2 keys round-trip bit-identical (mushroom/hot/40)");
         s7_free(s7);
+    }
+    /* (d) turbulence / erosion / wind sanity (CPU): the new per-step forces must
+     * stay finite and bounded — turb/wind are mass-conserving (forces/advection
+     * only), erode only removes mass. GPU<->CPU parity for all three is pinned
+     * by the WOOL_SIM_GPU=1 headless run (effect there sets turb/erode/wind). */
+    {
+        SmokeTile s; NsParams p;
+        const float org[3] = { 0, 0, 8 };
+        NS_SETUP();
+        e.smoke.turb = 0.3f; e.smoke.erode = 0.1f;
+        e.smoke.wind[0] = 0.5f; e.smoke.wind[1] = -0.2f;
+        ns_make_params(&p, &s, &e.smoke, org, 0.0f, 1.0f / 30.0f, 0.0f);
+        p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 4.0f; p.emit_speed = 6.0f;
+        double m0 = 0.0;
+        bool finite = true;
+        for (int k = 0; k < 30; ++k) {
+            if (k == 5) { p.emit_on = 0; m0 = smoke_mass(&s); }   /* stop emission, then watch it decay */
+            ns_step(&s, &p, &nv);
+            const size_t n3 = (size_t)s.n * s.n * s.n;
+            for (size_t i = 0; i < n3; ++i) {
+                if (!isfinite(s.density[i]) || !isfinite(s.temp[i])) finite = false;
+                if (s.density[i] < 0.0f) finite = false;
+            }
+        }
+        const double m1 = smoke_mass(&s);
+        CHECK(finite, "turb/erode/wind: 30 steps stay finite, density >= 0");
+        CHECK(m0 > 0.0 && m1 > 0.0 && m1 < m0 * 1.02,
+              "turb/erode/wind: mass decays after emission stops (%.2f -> %.2f)", m0, m1);
+        smoke_free(&s);
     }
     noisevol_free(&nv);
     #undef NS_SETUP

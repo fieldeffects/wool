@@ -23,4 +23,7 @@
         (obstacles 1)          ; terrain coupling on/off
         (mode mushroom)       ; burst | plume | mushroom (RT vortex-ring cap + stem)
         (perturb 0.28)         ; injection noise amplitude (RT seeding)
-        (perturb-seed 20260207)))
+        (perturb-seed 20260207)
+        (turb 0.25)            ; per-step curl-of-noise stir (breaks late-phase symmetry)
+        (erode 0.12)           ; noise-shaped density erosion (late-phase filaments)
+        (wind 0.6 0.3 0)))     ; ambient wind (world units/s)

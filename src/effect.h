@@ -146,6 +146,11 @@ typedef struct {
     int      mode;         ///< WOOL_SMOKE_*: burst | plume | mushroom
     float    perturb;      ///< injection noise amplitude (RT rollup seeding)
     uint32_t perturb_seed; ///< perturbation noise seed
+    float    turb;         ///< per-step turbulence: curl-of-noise stir amplitude
+                           ///< (breaks the late-phase symmetry; 0 = off)
+    float    erode;        ///< per-step noise-shaped density erosion (filaments
+                           ///< the late cloud; 0 = off)
+    float    wind[3];      ///< ambient wind velocity (world units/s)
 } FxSmoke;
 
 /** @brief The whole effect: version first, then the four named blocks. */
@@ -210,6 +215,9 @@ static inline void effect_defaults(Effect* e) {
     e->smoke.mode = WOOL_SMOKE_BURST;
     e->smoke.perturb = 0.2f;
     e->smoke.perturb_seed = 20260130u;
+    e->smoke.turb = 0.0f;
+    e->smoke.erode = 0.0f;
+    e->smoke.wind[0] = e->smoke.wind[1] = e->smoke.wind[2] = 0.0f;
 }
 
 /* --- s7 export / import --------------------------------------------------------
@@ -252,11 +260,14 @@ static inline bool effect_save(const Effect* e, const char* path) {
     if (e->smoke.has_hot)
         fprintf(f, " (hot %.9g %.9g %.9g)", (double)e->smoke.hot[0],
                 (double)e->smoke.hot[1], (double)e->smoke.hot[2]);
-    fprintf(f, " (obstacles %d) (mode %s) (perturb %.9g) (perturb-seed %u)))\n",
+    fprintf(f, " (obstacles %d) (mode %s) (perturb %.9g) (perturb-seed %u)",
             e->smoke.obstacles ? 1 : 0,
             e->smoke.mode == WOOL_SMOKE_PLUME ? "plume" :
             e->smoke.mode == WOOL_SMOKE_MUSHROOM ? "mushroom" : "burst",
             (double)e->smoke.perturb, e->smoke.perturb_seed);
+    fprintf(f, " (turb %.9g) (erode %.9g) (wind %.9g %.9g %.9g)))\n",
+            (double)e->smoke.turb, (double)e->smoke.erode,
+            (double)e->smoke.wind[0], (double)e->smoke.wind[1], (double)e->smoke.wind[2]);
     fclose(f);
     return true;
 }
@@ -422,6 +433,9 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         }
         e->smoke.perturb      = fx_real(s7, K, "perturb", e->smoke.perturb);
         e->smoke.perturb_seed = (uint32_t)fx_int(s7, K, "perturb-seed", e->smoke.perturb_seed);
+        e->smoke.turb  = fx_real(s7, K, "turb", e->smoke.turb);
+        e->smoke.erode = fx_real(s7, K, "erode", e->smoke.erode);
+        fx_vec3(s7, K, "wind", &e->smoke.wind[0], &e->smoke.wind[1], &e->smoke.wind[2]);
     }
     return true;
 }

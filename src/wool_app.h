@@ -1010,6 +1010,9 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             e.smoke.dissipation = 0.05f;
             e.smoke.vorticity = 0.15f;
             e.smoke.perturb = 0.2f;
+            e.smoke.turb = 0.3f;         /* exercise the per-step stir in the parity run */
+            e.smoke.erode = 0.1f;        /* exercise the commit erosion */
+            e.smoke.wind[0] = 0.5f; e.smoke.wind[1] = -0.2f;   /* exercise the wind backtrace */
             e.smoke.iterations = 60;   /* default */
             SmokeTile cpu, gpu_t;
             smoke_init(&cpu, n, bmin, bmax, 1u);

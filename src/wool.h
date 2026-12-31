@@ -164,7 +164,8 @@ typedef struct {
     Entity* lt_en, *lt_r, *lt_g, *lt_b, *lt_int_curve, *lt_radius, *lt_ox, *lt_oy, *lt_oz, *lt_life;
     Entity* lt_cr_curve, *lt_cg_curve, *lt_cb_curve;   /* light colour ramp */
     Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_scale, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
-    Entity* sm_iter, *sm_vort, *sm_temp, *sm_obst, *sm_mode, *sm_pert, *sm_pseed, *sm_hoten, *sm_hotr, *sm_hotg, *sm_hotb;
+    Entity* sm_iter, *sm_vort, *sm_temp, *sm_obst, *sm_mode, *sm_pert, *sm_pseed, *sm_hoten, *sm_hotr, *sm_hotg, *sm_hotb,
+            *sm_turb, *sm_erode, *sm_wx, *sm_wy, *sm_wz;
     bool trig_was, regen_was, save_was, load_was, play_was;
     float tl_last, tl_pushed;     /* timeline scrub bookkeeping (T slider) */
 
@@ -195,6 +196,10 @@ typedef struct {
     SmokeTile smoke;
     bool smoke_inited;
     uint64_t smoke_solids_rev;  /* scene_rev the solid mask was built for */
+    uint64_t mask_rev;          /* bumped on EVERY tile reset (the box may have
+                                 * moved/resized with SIZE even when the scene
+                                 * did not change) so the GPU mask re-uploads */
+    int      smoke_solids_obst; /* obstacles flag the solid mask was built with */
     float sim_acc;              /* fixed-step accumulator (perf pass: 30 Hz) */
     bool sim_on_gpu;            /* the NS sim is being stepped on GPU compute this
                                  * session (else the CPU tile holds the state) */
@@ -626,6 +631,11 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sm_pert, "wool-sm-pert-uid");
     WOOL_ENT(ed->sm_pseed, "wool-sm-pseed-uid");
     WOOL_ENT(ed->sm_hoten, "wool-sm-hoten-uid");
+    WOOL_ENT(ed->sm_turb, "wool-sm-turb-uid");
+    WOOL_ENT(ed->sm_erode, "wool-sm-erode-uid");
+    WOOL_ENT(ed->sm_wx, "wool-sm-wx-uid");
+    WOOL_ENT(ed->sm_wy, "wool-sm-wy-uid");
+    WOOL_ENT(ed->sm_wz, "wool-sm-wz-uid");
     WOOL_ENT(ed->sm_hotr, "wool-sm-hotr-uid");
     WOOL_ENT(ed->sm_hotg, "wool-sm-hotg-uid");
     WOOL_ENT(ed->sm_hotb, "wool-sm-hotb-uid");
@@ -771,10 +781,14 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
         smoke_init(&ed->smoke, gn, bmin, bmax, ed->fx.smoke.seed);
         ed->smoke_inited = true;
     } else {
+        /* same grid: keep the allocation but apply the FULL new box — SIZE
+         * scales `half`, so both corners move; keeping the old extent while
+         * moving the min corner made SIZE shift the cloud instead of growing
+         * it (and left cell inconsistent with bmin/bmax). The tile is reset
+         * right below, so resizing here loses nothing. */
         for (int a = 0; a < 3; ++a) {
-            const float e = ed->smoke.bmax[a] - ed->smoke.bmin[a];
             ed->smoke.bmin[a] = bmin[a];
-            ed->smoke.bmax[a] = bmin[a] + e;
+            ed->smoke.bmax[a] = bmax[a];
         }
         ed->smoke.cell = gn > 0 ? (bmax[0] - bmin[0]) / (float)gn : 1.0f;
     }
@@ -789,14 +803,16 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
         if (ed->fx.smoke.obstacles) {
             ns_build_solids(&ed->smoke, &ed->world);
             ed->smoke_solids_rev = ed->scene_rev;
-            ed->smoke.solids_rev = ed->scene_rev;
+            ed->smoke_solids_obst = 1;
+            ed->smoke.solids_rev = ++ed->mask_rev;
         } else {
             /* obstacles off: clear the mask but keep closed tile walls */
             const uint32_t nn = ed->smoke.n;
             memset(ed->smoke.solid, 0, (size_t)nn * nn * nn);
             ns_build_solids(&ed->smoke, nullptr);
             ed->smoke_solids_rev = ed->scene_rev;
-            ed->smoke.solids_rev = ed->scene_rev;
+            ed->smoke_solids_obst = 0;
+            ed->smoke.solids_rev = ++ed->mask_rev;
         }
 #if defined(WOOL_RENDERER_VULKAN)
         /* mirror the tile reset on the GPU sim (no-op until the sim buffers
@@ -827,12 +843,22 @@ constexpr float WOOL_SIM_DT = 1.0f / 30.0f;
  *         (nsgpu); otherwise it runs on the CPU tile. */
 static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
     if (!ed->smoke_inited || !ed->fx.smoke.enabled) return;
-    if (ed->fx.smoke.obstacles && ed->smoke_solids_rev != ed->scene_rev) {
-        ns_build_solids(&ed->smoke, &ed->world);   /* one n^3 SDF-sample pass */
+    /* rebuild the mask when the scene changed OR the OBST toggle flipped
+     * since the mask was built (toggling OBST mid-play must take effect
+     * immediately, not only at the next trigger) */
+    const bool want_obst = ed->fx.smoke.obstacles != 0;
+    if (ed->smoke_solids_rev != ed->scene_rev || want_obst != (ed->smoke_solids_obst != 0)) {
+        if (want_obst) ns_build_solids(&ed->smoke, &ed->world);   /* one n^3 SDF-sample pass */
+        else {
+            const uint32_t nn = ed->smoke.n;
+            memset(ed->smoke.solid, 0, (size_t)nn * nn * nn);
+            ns_build_solids(&ed->smoke, nullptr);   /* closed tile walls only */
+        }
         ed->smoke_solids_rev = ed->scene_rev;
-        ed->smoke.solids_rev = ed->scene_rev;
-        WOOL_LOG("[wool] smoke solid mask rebuilt for scene rev %llu\n",
-                 (unsigned long long)ed->scene_rev);
+        ed->smoke_solids_obst = want_obst ? 1 : 0;
+        ed->smoke.solids_rev = ++ed->mask_rev;   /* GPU mask re-upload */
+        WOOL_LOG("[wool] smoke solid mask rebuilt (scene rev %llu, obstacles %d)\n",
+                 (unsigned long long)ed->scene_rev, (int)want_obst);
     }
     const bool emitting = ed->play.active && ed->play.t <= ed->fx.smoke.lifetime;
     const float rate = emitting ? effect_smoke_emission_at(&ed->fx, &ed->play) : 0.0f;
@@ -1126,6 +1152,11 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->sm_hotr, ed->fx.smoke.hot[0]);
     WOOL_SET(ed->sm_hotg, ed->fx.smoke.hot[1]);
     WOOL_SET(ed->sm_hotb, ed->fx.smoke.hot[2]);
+    WOOL_SET(ed->sm_turb, ed->fx.smoke.turb);
+    WOOL_SET(ed->sm_erode, ed->fx.smoke.erode);
+    WOOL_SET(ed->sm_wx, ed->fx.smoke.wind[0]);
+    WOOL_SET(ed->sm_wy, ed->fx.smoke.wind[1]);
+    WOOL_SET(ed->sm_wz, ed->fx.smoke.wind[2]);
     #undef WOOL_SET
     wool_env_push_all(ed);   /* loaded curves -> envelope widgets */
     if (ed->field) ed->field->repaint = true;
@@ -1251,6 +1282,11 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->sm_hotr) fx->smoke.hot[0] = wool_slider_val(ed->sm_hotr);
     if (ed->sm_hotg) fx->smoke.hot[1] = wool_slider_val(ed->sm_hotg);
     if (ed->sm_hotb) fx->smoke.hot[2] = wool_slider_val(ed->sm_hotb);
+    if (ed->sm_turb)  fx->smoke.turb = wool_slider_val(ed->sm_turb);
+    if (ed->sm_erode) fx->smoke.erode = wool_slider_val(ed->sm_erode);
+    if (ed->sm_wx) fx->smoke.wind[0] = wool_slider_val(ed->sm_wx);
+    if (ed->sm_wy) fx->smoke.wind[1] = wool_slider_val(ed->sm_wy);
+    if (ed->sm_wz) fx->smoke.wind[2] = wool_slider_val(ed->sm_wz);
     /* push the timeline position into the T slider while playing (never while
      * the user is dragging it) */
     if (ed->sc_time && ed->field && ed->field->pressed != ed->sc_time) {
