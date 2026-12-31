@@ -166,6 +166,7 @@ typedef struct {
     Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_scale, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
     Entity* sm_iter, *sm_vort, *sm_temp, *sm_obst, *sm_mode, *sm_pert, *sm_pseed, *sm_hoten, *sm_hotr, *sm_hotg, *sm_hotb,
             *sm_turb, *sm_erode, *sm_wx, *sm_wy, *sm_wz;
+    Entity* sm_drag, *sm_cool, *sm_strat, *sm_throw, *sm_stick, *sm_tscale, *sm_absorb, *sm_scatter;
     bool trig_was, regen_was, save_was, load_was, play_was;
     float tl_last, tl_pushed;     /* timeline scrub bookkeeping (T slider) */
 
@@ -639,6 +640,14 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sm_hotr, "wool-sm-hotr-uid");
     WOOL_ENT(ed->sm_hotg, "wool-sm-hotg-uid");
     WOOL_ENT(ed->sm_hotb, "wool-sm-hotb-uid");
+    WOOL_ENT(ed->sm_drag, "wool-sm-drag-uid");
+    WOOL_ENT(ed->sm_cool, "wool-sm-cool-uid");
+    WOOL_ENT(ed->sm_strat, "wool-sm-strat-uid");
+    WOOL_ENT(ed->sm_throw, "wool-sm-throw-uid");
+    WOOL_ENT(ed->sm_stick, "wool-sm-stick-uid");
+    WOOL_ENT(ed->sm_tscale, "wool-sm-tscale-uid");
+    WOOL_ENT(ed->sm_absorb, "wool-sm-absorb-uid");
+    WOOL_ENT(ed->sm_scatter, "wool-sm-scatter-uid");
     #undef WOOL_ENT
 
     /* wire the envelope widgets to the effect's curves + value ranges; the
@@ -875,7 +884,7 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
          * sphere with the tile (which wool_trigger already grew) */
         const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
         p.emit_radius = 5.0f * sc;
-        p.emit_speed = 8.0f;
+        /* p.emit_speed comes from the THROW slider via ns_make_params */
         p.dissipation = diss;
 #if defined(WOOL_RENDERER_VULKAN)
         if (ed->use_gpu && preview_gpu_sim_step(&ed->gpu, &ed->renderer, &ed->smoke, &p, &ed->noise)) {
@@ -1157,6 +1166,14 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->sm_wx, ed->fx.smoke.wind[0]);
     WOOL_SET(ed->sm_wy, ed->fx.smoke.wind[1]);
     WOOL_SET(ed->sm_wz, ed->fx.smoke.wind[2]);
+    WOOL_SET(ed->sm_drag, ed->fx.smoke.drag);
+    WOOL_SET(ed->sm_cool, ed->fx.smoke.cool);
+    WOOL_SET(ed->sm_strat, ed->fx.smoke.strat);
+    WOOL_SET(ed->sm_throw, ed->fx.smoke.throw);
+    WOOL_SET(ed->sm_stick, ed->fx.smoke.stick);
+    WOOL_SET(ed->sm_tscale, ed->fx.smoke.tscale);
+    WOOL_SET(ed->sm_absorb, ed->fx.smoke.absorb);
+    WOOL_SET(ed->sm_scatter, ed->fx.smoke.scatter);
     #undef WOOL_SET
     wool_env_push_all(ed);   /* loaded curves -> envelope widgets */
     if (ed->field) ed->field->repaint = true;
@@ -1287,6 +1304,14 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->sm_wx) fx->smoke.wind[0] = wool_slider_val(ed->sm_wx);
     if (ed->sm_wy) fx->smoke.wind[1] = wool_slider_val(ed->sm_wy);
     if (ed->sm_wz) fx->smoke.wind[2] = wool_slider_val(ed->sm_wz);
+    if (ed->sm_drag)    fx->smoke.drag = wool_slider_val(ed->sm_drag);
+    if (ed->sm_cool)    fx->smoke.cool = wool_slider_val(ed->sm_cool);
+    if (ed->sm_strat)   fx->smoke.strat = wool_slider_val(ed->sm_strat);
+    if (ed->sm_throw)   fx->smoke.throw = wool_slider_val(ed->sm_throw);
+    if (ed->sm_stick)   fx->smoke.stick = wool_slider_val(ed->sm_stick);
+    if (ed->sm_tscale)  fx->smoke.tscale = wool_slider_val(ed->sm_tscale);
+    if (ed->sm_absorb)  fx->smoke.absorb = wool_slider_val(ed->sm_absorb);
+    if (ed->sm_scatter) fx->smoke.scatter = wool_slider_val(ed->sm_scatter);
     /* push the timeline position into the T slider while playing (never while
      * the user is dragging it) */
     if (ed->sc_time && ed->field && ed->field->pressed != ed->sc_time) {

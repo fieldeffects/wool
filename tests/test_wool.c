@@ -52,6 +52,8 @@ static void test_effect_roundtrip(void) {
     a.smoke.iterations = 33; a.smoke.vorticity = 0.51f; a.smoke.temperature = 2.5f;
     a.smoke.grid = 48; a.smoke.steps = 24; a.smoke.dissipation = 0.77f;
     a.smoke.buoyancy = 3.3f; a.smoke.expansion = 0.9f;
+    a.smoke.drag = 0.7f; a.smoke.cool = 0.9f; a.smoke.strat = 1.3f; a.smoke.throw = 12.5f;
+    a.smoke.stick = 0.4f; a.smoke.tscale = 9.0f; a.smoke.absorb = 1.7f; a.smoke.scatter = -0.4f;
     { const float tv[] = { 0.1f, 0.5f, 0.5f, 1.0f };
       wcurve_init(&a.smoke.emission, 2, tv); }
     snprintf(a.name, sizeof a.name, "test_roundtrip");
@@ -123,14 +125,22 @@ static void test_default_preset(void) {
     CHECK(a.smoke.obstacles == 1, "preset obstacles = 1 (terrain coupling)");
     CHECK(a.smoke.iterations == 60, "preset iterations = 60 (got %u)", a.smoke.iterations);
     CHECK(a.smoke.vorticity == 0.2f, "preset vorticity 0.2 (got %.9g)", (double)a.smoke.vorticity);
-    CHECK(a.smoke.perturb == 0.28f && a.smoke.perturb_seed == 20260207u,
-          "preset perturb 0.28 / seed 20260207 (got %.9g / %u)",
+    /* the modifier sliders default to NEUTRAL (off / identity) in the preset */
+    CHECK(a.smoke.perturb == 0.0f && a.smoke.perturb_seed == 20260207u,
+          "preset perturb 0 (neutral) / seed 20260207 (got %.9g / %u)",
           (double)a.smoke.perturb, a.smoke.perturb_seed);
-    CHECK(a.smoke.turb == 0.25f && a.smoke.erode == 0.12f &&
-          a.smoke.wind[0] == 0.6f && a.smoke.wind[1] == 0.3f && a.smoke.wind[2] == 0.0f,
-          "preset turb/erode/wind (got %.9g / %.9g / %.9g %.9g %.9g)",
+    CHECK(a.smoke.turb == 0.0f && a.smoke.erode == 0.0f &&
+          a.smoke.wind[0] == 0.0f && a.smoke.wind[1] == 0.0f && a.smoke.wind[2] == 0.0f,
+          "preset turb/erode/wind all neutral 0 (got %.9g / %.9g / %.9g %.9g %.9g)",
           (double)a.smoke.turb, (double)a.smoke.erode,
           (double)a.smoke.wind[0], (double)a.smoke.wind[1], (double)a.smoke.wind[2]);
+    CHECK(a.smoke.drag == 0.0f && a.smoke.cool == 0.0f && a.smoke.strat == 0.8f &&
+          a.smoke.throw == 8.0f && a.smoke.stick == 0.0f && a.smoke.tscale == 4.0f &&
+          a.smoke.absorb == 1.0f && a.smoke.scatter == 0.0f,
+          "preset v3 keys all neutral (got drag %.9g cool %.9g strat %.9g throw %.9g stick %.9g tscale %.9g absorb %.9g scatter %.9g)",
+          (double)a.smoke.drag, (double)a.smoke.cool, (double)a.smoke.strat,
+          (double)a.smoke.throw, (double)a.smoke.stick, (double)a.smoke.tscale,
+          (double)a.smoke.absorb, (double)a.smoke.scatter);
     /* round-trip: save the loaded preset, reload into fresh defaults, memcmp */
     wf_mkdir("test-save");
     CHECK(effect_save(&a, "test-save/preset.scm"), "effect_save wrote test-save/preset.scm");
@@ -479,8 +489,12 @@ static void test_ns(void) {
                   e.smoke.obstacles == 1 && e.smoke.mode == WOOL_SMOKE_BURST &&
                   e.smoke.perturb == d.smoke.perturb && e.smoke.perturb_seed == 20260130u &&
                   e.smoke.has_hot == 0 &&
-                  e.smoke.buoyancy == 2.2f && e.smoke.grid == 64,
-                  "missing v2 keys fall back to solver defaults (%u iters/obst=1/burst), old keys kept",
+                  e.smoke.buoyancy == 2.2f && e.smoke.grid == 64 &&
+                  e.smoke.drag == d.smoke.drag && e.smoke.cool == d.smoke.cool &&
+                  e.smoke.strat == d.smoke.strat && e.smoke.throw == d.smoke.throw &&
+                  e.smoke.stick == d.smoke.stick && e.smoke.tscale == d.smoke.tscale &&
+                  e.smoke.absorb == d.smoke.absorb && e.smoke.scatter == d.smoke.scatter,
+                  "missing v2/v3 keys fall back to solver defaults (%u iters/obst=1/burst), old keys kept",
                   d.smoke.iterations);
         }
         /* new keys round-trip: mushroom + hot tint */
@@ -491,6 +505,8 @@ static void test_ns(void) {
         a.smoke.hot[0] = 1.0f; a.smoke.hot[1] = 0.45f; a.smoke.hot[2] = 0.1f;
         a.smoke.iterations = 40; a.smoke.vorticity = 0.3f; a.smoke.temperature = 2.5f;
         a.smoke.obstacles = 0; a.smoke.perturb = 0.7f; a.smoke.perturb_seed = 99u;
+        a.smoke.drag = 0.31f; a.smoke.cool = 0.12f; a.smoke.strat = 2.1f; a.smoke.throw = 15.0f;
+        a.smoke.stick = 0.65f; a.smoke.tscale = 11.0f; a.smoke.absorb = 2.3f; a.smoke.scatter = 0.55f;
         CHECK(effect_save(&a, "test-save/v2keys.scm"), "effect_save wrote v2 keys");
         effect_defaults(&b);
         CHECK(effect_load(&b, "test-save/v2keys.scm", s7), "effect_load read v2 keys");
@@ -507,6 +523,8 @@ static void test_ns(void) {
         NS_SETUP();
         e.smoke.turb = 0.3f; e.smoke.erode = 0.1f;
         e.smoke.wind[0] = 0.5f; e.smoke.wind[1] = -0.2f;
+        e.smoke.drag = 0.8f; e.smoke.cool = 0.6f; e.smoke.stick = 0.5f;
+        e.smoke.tscale = 8.0f; e.smoke.strat = 1.5f; e.smoke.throw = 9.0f;
         ns_make_params(&p, &s, &e.smoke, org, 0.0f, 1.0f / 30.0f, 0.0f);
         p.emit_on = 1; p.emit_rate = 1.0f; p.emit_radius = 4.0f; p.emit_speed = 6.0f;
         double m0 = 0.0;

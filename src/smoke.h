@@ -379,6 +379,10 @@ typedef struct {
     float    turb;        ///< per-step curl-of-noise stir amplitude (late-phase symmetry breaker)
     float    erode;       ///< per-step noise-shaped density erosion (late-phase filaments)
     float    wind_x, wind_y, wind_z;   ///< ambient wind (world units/s), added at the advect backtrace
+    float    drag;        ///< linear velocity damping 1/s: uc *= 1/(1+drag*dt) in FORCES (0 = off)
+    float    cool;        ///< extra temperature relaxation 1/s in COMMIT (0 = decays with density)
+    float    stick;       ///< wall tangential damping 0..1 in FORCES (0 = free-slip, 1 = no-slip)
+    float    tscale;      ///< turbulence wavelength in cells: e = tscale/n (default 4)
     float    bmin_x, bmin_y, bmin_z;   ///< tile world AABB min (emission in world coords)
     uint32_t pad[1];
 } NsParams;
@@ -437,14 +441,15 @@ static inline void ns_make_params(NsParams* restrict p, const SmokeTile* restric
     p->temperature = fx->temperature;
     p->dissipation = fx->dissipation;
     p->tamb_lo = 0.0f;
-    p->tamb_hi = 0.8f;      /* stable gradient: warm aloft — the plume cap stalls */
+    p->tamb_hi = fx->strat; /* stratification gradient (default 0.8: warm aloft —
+                             * the plume cap stalls); the STRAT/ATMOSPHERE slider */
     p->obstacles = fx->obstacles ? 1 : 0;
     p->mode = fx->mode;
     p->emit_on = rate > 0.0f ? 1 : 0;
     p->emit_ox = origin[0]; p->emit_oy = origin[1]; p->emit_oz = origin[2];
     p->emit_radius = 1.0f;   /* caller sets the world-space base radius */
     p->emit_rate = rate;
-    p->emit_speed = 6.0f;
+    p->emit_speed = fx->throw;   /* THROW slider (default 8) */
     p->emit_phase = phase;
     p->perturb = fx->perturb;
     p->perturb_seed = fx->perturb_seed;
@@ -452,6 +457,10 @@ static inline void ns_make_params(NsParams* restrict p, const SmokeTile* restric
     p->turb = fx->turb;
     p->erode = fx->erode;
     p->wind_x = fx->wind[0]; p->wind_y = fx->wind[1]; p->wind_z = fx->wind[2];
+    p->drag = fx->drag;
+    p->cool = fx->cool;
+    p->stick = fx->stick;
+    p->tscale = fx->tscale > 0.0f ? fx->tscale : 4.0f;
     p->bmin_x = s->bmin[0]; p->bmin_y = s->bmin[1]; p->bmin_z = s->bmin[2];
 }
 
@@ -845,15 +854,16 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                  * COST: 4 trilinear noise taps per active cell per step.
                  * Mirrored 1:1 in shaders/ns.comp FORCES_B. */
                 if (nv && p->turb > 0.0f) {
-                    /* COARSE band: gradient over 8 cells (e = 4*inv_n) — 1-cell
-                     * noise is killed by numerical diffusion within a step,
-                     * so the stir must live at several-cell scale to survive
-                     * the projection and read visually */
+                    /* COARSE band: gradient over 2*tscale cells (e = tscale*inv_n,
+                     * default tscale=4 -> the original 4*inv_n) — 1-cell noise is
+                     * killed by numerical diffusion within a step, so the stir
+                     * must live at several-cell scale to survive the projection
+                     * and read visually. The TURB SCALE slider sets tscale. */
                     const float inv_n = 1.0f / (float)n;
                     const float lx = ((float)i + 0.5f) * inv_n;
                     const float ly = ((float)j + 0.5f) * inv_n;
                     const float lz = ((float)k + 0.5f) * inv_n;
-                    const float e = 4.0f * inv_n;
+                    const float e = p->tscale * inv_n;
                     const float gx = ns_turb_sample(nv, lx + e, ly, lz, p->turb_seed)
                                    - ns_turb_sample(nv, lx - e, ly, lz, p->turb_seed);
                     const float gy = ns_turb_sample(nv, lx, ly + e, lz, p->turb_seed)
@@ -862,6 +872,38 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                     s->uc[c * 3 + 0] += gy * 0.7f * ca * dt;
                     s->uc[c * 3 + 1] += -gx * 0.7f * ca * dt;
                     s->uc[c * 3 + 2] += (gx * 0.3f - gy * 0.3f) * ca * dt;
+                }
+                /* wall STICKINESS: blend free-slip (stick=0, the default — the
+                 * organic-smoke choice, tangential velocity survives at walls)
+                 * toward no-slip (stick=1). A fluid cell with a solid neighbour
+                 * in x loses its tangential (y,z) velocity, etc. Solid cells are
+                 * never active (ns_mask), so this runs on fluid cells only.
+                 * stick=0 -> factor exactly 1.0f (bitwise unchanged). Mirrored
+                 * 1:1 in shaders/ns.comp FORCES_B. */
+                if (p->stick > 0.0f) {
+                    const float kt = 1.0f - p->stick;
+                    if ((i > 0 && s->solid[smoke_idx(s, i - 1, j, k)]) ||
+                        (i + 1 < n && s->solid[smoke_idx(s, i + 1, j, k)])) {
+                        s->uc[c * 3 + 1] *= kt; s->uc[c * 3 + 2] *= kt;
+                    }
+                    if ((j > 0 && s->solid[smoke_idx(s, i, j - 1, k)]) ||
+                        (j + 1 < n && s->solid[smoke_idx(s, i, j + 1, k)])) {
+                        s->uc[c * 3 + 0] *= kt; s->uc[c * 3 + 2] *= kt;
+                    }
+                    if ((k > 0 && s->solid[smoke_idx(s, i, j, k - 1)]) ||
+                        (k + 1 < n && s->solid[smoke_idx(s, i, j, k + 1)])) {
+                        s->uc[c * 3 + 0] *= kt; s->uc[c * 3 + 1] *= kt;
+                    }
+                }
+                /* DRAG: linear velocity damping uc *= 1/(1+drag*dt) — sets the
+                 * plume's throw height (how far it coasts before buoyancy/stall
+                 * dominates). drag=0 -> factor exactly 1.0f (bitwise unchanged).
+                 * Mirrored 1:1 in shaders/ns.comp FORCES_B. */
+                if (p->drag > 0.0f) {
+                    const float dr = 1.0f / (1.0f + p->drag * dt);
+                    s->uc[c * 3 + 0] *= dr;
+                    s->uc[c * 3 + 1] *= dr;
+                    s->uc[c * 3 + 2] *= dr;
                 }
                 /* CFL clamp: |u| <= 0.45*cell/dt keeps the backtrace
                  * displacement <= 0.45 cells/step (stability + the fold in
@@ -1084,6 +1126,12 @@ static inline void ns_step(SmokeTile* restrict s, const NsParams* restrict p,
                 const float tamb = ns_tamb(p, k);
                 float d = s->sd[c] * keep;
                 float t = tamb + (s->st[c] - tamb) * keep;
+                /* COOLING: extra temperature relaxation toward ambient on top of
+                 * the density dissipation — the hot core loses buoyancy sooner,
+                 * so the mushroom cap stalls and rolls earlier. cool=0 -> factor
+                 * exactly 1.0f (bitwise unchanged). Mirrored 1:1 in ns.comp COMMIT. */
+                if (p->cool > 0.0f)
+                    t = tamb + (t - tamb) / (1.0f + p->cool * dt);
                 /* erosion: noise-shaped density removal proportional to d, so
                  * thin regions vanish first and the late cloud breaks into
                  * filaments instead of one smooth symmetric blob. COST: 1
@@ -1162,8 +1210,17 @@ static inline void smoke_raymarch_sw(const SmokeTile* restrict s, const WoolCam*
     const float wl = sqrtf(cam->wx * cam->wx + cam->wy * cam->wy + cam->wz * cam->wz);
     const float dx = -cam->wx / wl, dy = -cam->wy / wl, dz = -cam->wz / wl;
     const float tn = cam->t0 + cam->zr;
-    const float sigma = 6.0f;          /* extinction coefficient (tunable) */
+    const float sigma = 6.0f * fx->absorb;  /* extinction — ABSORPTION slider (1 = old 6.0) */
     const float fade = 2.0f;            /* soft depth fade range (world units) */
+    /* SCATTERING: Henyey-Greenstein phase on the sun term, g = fx->scatter.
+     * Normalised so phase(g=0) == 1 (isotropic — bitwise the old behaviour).
+     * cos = dot(sunDir, -rayDir): +1 when looking toward the sun (g>0 then
+     * brightens the sun-facing rim — the silver-lining look). Mirrored 1:1
+     * in shaders/smoke.frag. */
+    const float hg = fminf(fmaxf(fx->scatter, -0.95f), 0.95f);
+    const float hgc = -(sun->dx * dx + sun->dy * dy + sun->dz * dz);   /* cos(theta) */
+    const float hgp = (1.0f - hg * hg) /
+        powf(fmaxf(1.0f + hg * hg - 2.0f * hg * hgc, 1e-4f), 1.5f);
     for (int32_t py = ct; py <= cb; ++py)
         for (int32_t px = cl; px <= cr; ++px) {
             /* ray origin on the near plane at this pixel */
@@ -1228,10 +1285,11 @@ static inline void smoke_raymarch_sw(const SmokeTile* restrict s, const WoolCam*
                     tg = fx->g + (fx->hot[1] - fx->g) * m;
                     tb = fx->b + (fx->hot[2] - fx->b) * m;
                 }
-                /* analytic light per sample: ambient + sun + point lights, no shadows */
-                float sr = amb + 0.5f * sun->intensity;
-                float sg = amb + 0.5f * sun->intensity;
-                float sb = amb + 0.5f * sun->intensity;
+                /* analytic light per sample: ambient + sun (phase-scattered) + point lights */
+                const float sunI = 0.5f * sun->intensity * hgp;
+                float sr = amb + sunI;
+                float sg = amb + sunI;
+                float sb = amb + sunI;
                 for (uint32_t pi = 0; pi < npoints && pi < WOOL_MAX_POINT_LIGHTS; ++pi) {
                     const WoolPointLight* pl = &points[pi];
                     const float ldx = pl->x - wx, ldy = pl->y - wy, ldz = pl->z - wz;

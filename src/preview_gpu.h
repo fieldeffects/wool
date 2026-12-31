@@ -95,6 +95,7 @@ typedef struct {
     float sun[4];        /* xyz dir toward sun, w intensity */
     float points[4][4];
     float pcols[4][4];   /* rgb + w radius */
+    float extra[4];      /* x: scattering g (Henyey-Greenstein, 0 = isotropic) */
 } SmokeUBO;
 
 /** @brief One host-visible buffer with one slot per frame in flight
@@ -1255,9 +1256,10 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             mu->camW[0] = cam->wx; mu->camW[1] = cam->wy; mu->camW[2] = cam->wz; mu->camW[3] = cam->zr;
             mu->boxMin[0] = smoke->bmin[0]; mu->boxMin[1] = smoke->bmin[1];
             mu->boxMin[2] = smoke->bmin[2];
-            mu->boxMin[3] = 6.0f;   /* sigma (extinction) — MUST match the SW
-                                     * raymarch's sigma (smoke_raymarch_sw) so the
-                                     * GPU preview and the headless captures agree */
+            mu->boxMin[3] = 6.0f * fx->smoke.absorb;   /* sigma (extinction) — ABSORPTION
+                                     * slider; MUST match the SW raymarch's sigma
+                                     * (smoke_raymarch_sw) so the GPU preview and
+                                     * the headless captures agree */
             mu->boxMax[0] = smoke->bmax[0]; mu->boxMax[1] = smoke->bmax[1];
             mu->boxMax[2] = smoke->bmax[2]; mu->boxMax[3] = (float)fx->smoke.steps;
             mu->tint[0] = fx->smoke.r; mu->tint[1] = fx->smoke.g;
@@ -1286,6 +1288,8 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
                     memset(mu->pcols[i], 0, sizeof mu->pcols[i]);
                 }
             }
+            mu->extra[0] = fminf(fmaxf(fx->smoke.scatter, -0.95f), 0.95f);
+            mu->extra[1] = 0.0f; mu->extra[2] = 0.0f; mu->extra[3] = 0.0f;
         }
     }
 

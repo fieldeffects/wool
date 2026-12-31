@@ -32,6 +32,7 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4 sun;         /* xyz: dir toward the sun, w: intensity */
     vec4 points[4];    /* point lights: xyz pos, w intensity */
     vec4 pcols[4];    /* point lights: rgb + w: radius */
+    vec4 extra;       /* x: scattering g (Henyey-Greenstein on the sun term) */
 } ubo;
 
 layout(set = 0, binding = 1) readonly buffer CellBuf { vec2 cell[]; }; /* n^3: (density, temp) */
@@ -132,8 +133,15 @@ void main() {
             float m = clamp(dt.y, 0.0, 1.0);
             tintc = ubo.tint.rgb + (ubo.tint2.rgb - ubo.tint.rgb) * m;
         }
-        /* analytic light per sample: ambient + sun + point lights (no shadows) */
-        vec3 li = vec3(amb + 0.5 * ubo.params.y * ubo.sun.w);
+        /* analytic light per sample: ambient + sun + point lights (no shadows).
+         * SCATTERING: Henyey-Greenstein phase on the sun term, normalised so
+         * g=0 -> phase exactly 1 (isotropic, the old behaviour). cos = dot(sunDir,
+         * -rayDir): +1 looking toward the sun — g>0 brightens the sun-facing rim.
+         * Mirrored 1:1 in smoke_raymarch_sw (src/smoke.h). */
+        float gg = clamp(ubo.extra.x, -0.95, 0.95);
+        float hgc = dot(normalize(ubo.sun.xyz), -dir);
+        float hgp = (1.0 - gg * gg) / pow(max(1.0 + gg * gg - 2.0 * gg * hgc, 1e-4), 1.5);
+        vec3 li = vec3(amb + 0.5 * ubo.params.y * ubo.sun.w * hgp);
         for (uint i = 0u; i < 4u; ++i) {
             float inten = ubo.points[i].w;
             if (inten <= 0.0) continue;

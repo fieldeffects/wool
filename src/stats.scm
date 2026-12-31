@@ -6,8 +6,8 @@
 (define st-fps-uid   (encode-uid mt-stats 0 pt-text 1))
 (define st-stats-uid (encode-uid mt-stats 0 pt-text 2))
 
-(define st-line-w    (ui-u 124))                       ; 31 glyphs * 8 px
-(define stats-width  (+ ui-pad st-line-w ui-pad))
+(define stats-width  panel-w)                          ; same width as every other panel
+(define st-line-w    (- stats-width (* 2 ui-pad)))     ; text lines span the content row
 (define stats-height (+ (ui-row 1) ui-row-h ui-pad))  ; 2 text rows + padding
 (define stats-anchors ANCHOR_NONE)
 

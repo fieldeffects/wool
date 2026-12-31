@@ -1013,6 +1013,12 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             e.smoke.turb = 0.3f;         /* exercise the per-step stir in the parity run */
             e.smoke.erode = 0.1f;        /* exercise the commit erosion */
             e.smoke.wind[0] = 0.5f; e.smoke.wind[1] = -0.2f;   /* exercise the wind backtrace */
+            e.smoke.drag = 0.4f;         /* exercise the drag */
+            e.smoke.cool = 0.6f;         /* exercise the extra temp relaxation */
+            e.smoke.stick = 0.35f;       /* exercise the wall tangential damping (solids on) */
+            e.smoke.tscale = 7.0f;       /* exercise a non-default turbulence band */
+            e.smoke.strat = 1.5f;        /* exercise a non-default ambient gradient */
+            e.smoke.throw = 9.0f;        /* exercise a non-default emission speed */
             e.smoke.iterations = 60;   /* default */
             SmokeTile cpu, gpu_t;
             smoke_init(&cpu, n, bmin, bmax, 1u);
@@ -1023,7 +1029,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             p.emit_on = 1;
             p.emit_radius = 2.0f;
             p.emit_rate = 1.0f;
-            p.emit_speed = 6.0f;
+            /* p.emit_speed already = e.smoke.throw (9.0) via ns_make_params */
             ns_reset(&cpu, &p);
             ns_build_solids(&cpu, &f);
             cpu.solids_rev = 77;

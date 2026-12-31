@@ -30,7 +30,7 @@
 (define sc-retrig-uid (encode-uid mt-scene 0 pt-control 10))
 (define sc-retrig-label-uid (encode-uid mt-scene 0 pt-text 12))
 
-(define scene-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
+(define scene-width  panel-w)
 (define scene-height (+ (ui-row 9) ui-row-h ui-pad))
 (define scene-anchors ANCHOR_NONE)
 
@@ -48,7 +48,7 @@
       ;; SEED — deterministic scene seed (tunes a parameter -> grip)
       (ui-label-slider scene-id sc-seed-label-uid sc-seed-uid "SEED" (ui-row 1)
                        ui-slider-w 20260101 1 99999999 1 0)
-      (ui-button scene-id sc-regen-uid sc-regen-cap-uid "REGEN" sc-b0-x (ui-row 2) sc-btn-w)
+      (ui-button scene-id sc-regen-uid sc-regen-cap-uid "REGENERATE" sc-b0-x (ui-row 2) sc-btn-w)
       (ui-button scene-id sc-trig-uid sc-trig-cap-uid "TRIGGER" sc-b1-x (ui-row 2) sc-btn-w)
       (ui-button scene-id sc-save-uid sc-save-cap-uid "SAVE" sc-b0-x (ui-row 3) sc-btn-w)
       (ui-button scene-id sc-load-uid sc-load-cap-uid "LOAD" sc-b1-x (ui-row 3) sc-btn-w)
@@ -61,7 +61,7 @@
       (ui-button scene-id sc-play-uid sc-play-cap-uid "PLAY" sc-b0-x (ui-row 6) sc-btn-w)
       (ui-toggle-label scene-id sc-loop-uid sc-loop-label-uid "LOOP" sc-b1-x (ui-row 6) 0)
       ;; T is a POSITION (effect time) -> ribbon style
-      (ui-ribbon-label-slider scene-id sc-time-label-uid sc-time-uid "T" (ui-row 7)
+      (ui-ribbon-label-slider scene-id sc-time-label-uid sc-time-uid "TIME" (ui-row 7)
                        ui-slider-w 0 0 60 0.5 0.1)
       ;; RETRIGGER — on (default): a new TRIGGER/LMB replaces all playing
       ;; explosions; off: old ones keep playing and a new one is added

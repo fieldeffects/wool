@@ -101,7 +101,9 @@ The **default effect is the bundled v2 preset `mushroom_ns`**
 seeded into `<exe>/effects/` on first run; loaded at startup unless
 `WOOL_LOAD=<path>` / `WOOL_EFFECT=<name>` override). It showcases the v2
 solver keys: `(mode mushroom) (hot …) (obstacles 1) (iterations 60)
-(vorticity …) (temperature …) (perturb …) (perturb-seed …)`.
+(vorticity …) (temperature …)` — while every MODIFIER slider (perturb, turb,
+erode, wind, drag, cool, stick, scatter) defaults to its NEUTRAL value (0 /
+identity), so a fresh effect is plain and each knob is opt-in.
 
 ```scheme
 ((version 1)
@@ -121,11 +123,20 @@ solver keys: `(mode mushroom) (hot …) (obstacles 1) (iterations 60)
         (hot 1.0 0.9 0.8)      ; optional hot tint (cool = color) for the render
         (obstacles 1)          ; terrain coupling on/off
         (mode burst)           ; burst | plume | mushroom
-        (perturb 0.2)          ; injection noise amplitude (RT seeding)
+        (perturb 0)            ; injection noise amplitude (RT seeding) — neutral = 0
         (perturb-seed 20260130)
-        (turb 0.2)             ; per-step curl-of-noise stir (late-phase symmetry breaker)
-        (erode 0.1)            ; noise-shaped density erosion (late-phase filaments)
-        (wind 0 0 0)))        ; ambient wind (world units/s)
+        (turb 0)               ; per-step curl-of-noise stir — neutral = 0 (off)
+        (erode 0)              ; noise-shaped density erosion — neutral = 0 (off)
+        (wind 0 0 0)           ; ambient wind (world units/s) — neutral = 0
+        ;; v3 tuning keys — also optional, same version-1 rule:
+        (drag 0)               ; linear velocity damping 1/s (plume throw vs puff)
+        (cool 0)               ; extra temperature relaxation 1/s (cap stalls earlier)
+        (strat 0.8)            ; ambient temperature at tile TOP (bottom = 0)
+        (throw 8)              ; emission outward speed (world units/s)
+        (stick 0)              ; wall tangential damping 0..1 (0 = free-slip)
+        (tscale 4)             ; turbulence wavelength in cells
+        (absorb 1)             ; raymarch extinction multiplier (render only)
+        (scatter 0)))          ; Henyey-Greenstein g on the sun term (render only)
  ;; (scale …) on smoke and (cr/cg/cb …) on light are also optional keys
  ;; (defaults 1 / flat 1) — same version-1 rule. (blast …) / (sparks …)
  ;; blocks in old files are ignored (those layers were removed).

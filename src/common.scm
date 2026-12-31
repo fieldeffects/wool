@@ -124,10 +124,14 @@
 (define ui-btn-h   ui-row-h)                        ; button height
 (define ui-check   ui-row-h)                        ; checkbox edge (square)
 (define ui-row-pitch (+ ui-row-h ui-gap))           ; top-to-top pitch of content rows
-(define ui-label-w  (ui-u 32))                      ; label column width
+(define ui-label-w  (ui-u 48))                      ; label column width (12 glyphs — full-word captions)
 (define ui-slider-w (ui-u 56))                      ; slider width (a value readout follows)
 (define ui-val-w   (ui-u 32))                       ; value readout width (8 glyphs)
 (define ui-curve-h (ui-u 16))                       ; curve widget height (32 px)
+;; Every docked panel (scene/light/smoke/stats) uses THIS width — panels must
+;; all be the same size, so they share one formula instead of re-deriving it.
+;; (Defined after all components above so the references resolve.)
+(define panel-w    (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
 
 ;; Top of content row n.
 (define (ui-row n) (+ ui-pad (* n ui-row-pitch)))

@@ -151,6 +151,23 @@ typedef struct {
     float    erode;        ///< per-step noise-shaped density erosion (filaments
                            ///< the late cloud; 0 = off)
     float    wind[3];      ///< ambient wind velocity (world units/s)
+    /* --- v3 tuning keys (additive; version stays 1, old files keep defaults) --- */
+    float    drag;         ///< linear velocity damping 1/s (0 = off): long plume vs short puff
+    float    cool;         ///< extra temperature relaxation 1/s on top of dissipation
+                           ///< (0 = temperature decays with density; >0 = the hot core
+                           ///< cools faster, so the mushroom cap stalls earlier)
+    float    strat;        ///< ambient temperature at the tile TOP (bottom = 0):
+                           ///< the stratification gradient — warm aloft = stable air
+    float    throw;        ///< emission outward speed (world units/s): how far the
+                           ///< burst is thrown before buoyancy takes over
+    float    stick;        ///< wall tangential damping 0..1 (0 = free-slip default,
+                           ///< 1 = no-slip): smoke hugging walls vs sliding off them
+    float    tscale;       ///< turbulence wavelength in cells (default 4): big slow
+                           ///< swirls vs fine wisps
+    float    absorb;       ///< raymarch extinction multiplier (1 = default sigma):
+                           ///< thick dark smoke vs faint haze (render only)
+    float    scatter;      ///< Henyey-Greenstein g in [-0.95, 0.95] for the sun term
+                           ///< (0 = isotropic): smoke glows looking toward the sun
 } FxSmoke;
 
 /** @brief The whole effect: version first, then the four named blocks. */
@@ -213,11 +230,21 @@ static inline void effect_defaults(Effect* e) {
     e->smoke.has_hot = 0;      /* default: no hot tint — cool = color */
     e->smoke.obstacles = 1;
     e->smoke.mode = WOOL_SMOKE_BURST;
-    e->smoke.perturb = 0.2f;
+    e->smoke.perturb = 0.0f;   /* neutral default: no RT injection noise */
     e->smoke.perturb_seed = 20260130u;
     e->smoke.turb = 0.0f;
     e->smoke.erode = 0.0f;
     e->smoke.wind[0] = e->smoke.wind[1] = e->smoke.wind[2] = 0.0f;
+    /* v3 tuning defaults (0/1-valued ones are bitwise-inert: they multiply by
+     * exactly 1.0f in the solver/render, so old effect files behave identically) */
+    e->smoke.drag = 0.0f;
+    e->smoke.cool = 0.0f;
+    e->smoke.strat = 0.8f;    /* matches the old hardcoded tamb_hi */
+    e->smoke.throw = 8.0f;    /* matches the old hardcoded emit_speed */
+    e->smoke.stick = 0.0f;
+    e->smoke.tscale = 4.0f;   /* matches the old fixed 4-cell turbulence band */
+    e->smoke.absorb = 1.0f;   /* sigma = 6.0 * absorb — 1 keeps the old 6.0 */
+    e->smoke.scatter = 0.0f;  /* HG phase(0) = 1 — isotropic, unchanged */
 }
 
 /* --- s7 export / import --------------------------------------------------------
@@ -265,9 +292,13 @@ static inline bool effect_save(const Effect* e, const char* path) {
             e->smoke.mode == WOOL_SMOKE_PLUME ? "plume" :
             e->smoke.mode == WOOL_SMOKE_MUSHROOM ? "mushroom" : "burst",
             (double)e->smoke.perturb, e->smoke.perturb_seed);
-    fprintf(f, " (turb %.9g) (erode %.9g) (wind %.9g %.9g %.9g)))\n",
+    fprintf(f, " (turb %.9g) (erode %.9g) (wind %.9g %.9g %.9g)",
             (double)e->smoke.turb, (double)e->smoke.erode,
             (double)e->smoke.wind[0], (double)e->smoke.wind[1], (double)e->smoke.wind[2]);
+    fprintf(f, " (drag %.9g) (cool %.9g) (strat %.9g) (throw %.9g) (stick %.9g) (tscale %.9g) (absorb %.9g) (scatter %.9g)))\n",
+            (double)e->smoke.drag, (double)e->smoke.cool, (double)e->smoke.strat,
+            (double)e->smoke.throw, (double)e->smoke.stick, (double)e->smoke.tscale,
+            (double)e->smoke.absorb, (double)e->smoke.scatter);
     fclose(f);
     return true;
 }
@@ -436,6 +467,15 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->smoke.turb  = fx_real(s7, K, "turb", e->smoke.turb);
         e->smoke.erode = fx_real(s7, K, "erode", e->smoke.erode);
         fx_vec3(s7, K, "wind", &e->smoke.wind[0], &e->smoke.wind[1], &e->smoke.wind[2]);
+        /* v3 keys — optional, solver-default fallbacks */
+        e->smoke.drag    = fx_real(s7, K, "drag", e->smoke.drag);
+        e->smoke.cool    = fx_real(s7, K, "cool", e->smoke.cool);
+        e->smoke.strat   = fx_real(s7, K, "strat", e->smoke.strat);
+        e->smoke.throw   = fx_real(s7, K, "throw", e->smoke.throw);
+        e->smoke.stick   = fx_real(s7, K, "stick", e->smoke.stick);
+        e->smoke.tscale  = fx_real(s7, K, "tscale", e->smoke.tscale);
+        e->smoke.absorb  = fx_real(s7, K, "absorb", e->smoke.absorb);
+        e->smoke.scatter = fx_real(s7, K, "scatter", e->smoke.scatter);
     }
     return true;
 }

@@ -98,6 +98,10 @@ layout(set = 0, binding = 18) buffer Params {
     precise float p_turb;         /* per-step curl-of-noise stir amplitude */
     precise float p_erode;        /* per-step noise-shaped density erosion */
     precise float p_wind_x, p_wind_y, p_wind_z;   /* ambient wind (world units/s) */
+    precise float p_drag;         /* linear velocity damping 1/s (0 = off) */
+    precise float p_cool;         /* extra temp relaxation 1/s in COMMIT (0 = off) */
+    precise float p_stick;        /* wall tangential damping 0..1 (0 = free-slip) */
+    precise float p_tscale;       /* turbulence wavelength in cells (default 4) */
     precise float p_bmin_x;
     precise float p_bmin_y;
     precise float p_bmin_z;
@@ -403,6 +407,9 @@ void main() {
         if (valid) {
             d = cell2[c].x * keep;
             t = tb + (cell2[c].y - tb) * keep;
+            /* COOLING — mirror of CPU pass 9 (0 -> factor exactly 1) */
+            if (P.p_cool > 0.0)
+                t = tb + (t - tb) / (1.0 + P.p_cool * P.p_dt);
             /* erosion (mirror of CPU pass 9): noise-shaped removal ∝ d, so thin
              * regions vanish first — late-phase filaments. COST: 1 noise tap
              * per cell with d>0 per step */
@@ -496,12 +503,12 @@ void main() {
             /* turbulence: divergence-free 2D stir of the noise volume (mirror
              * of CPU pass 2). COST: 4 trilinear noise taps per active cell/step */
             if (P.p_turb > 0.0) {
-                /* COARSE band: gradient over 8 cells (e = 4*inv_n) */
+                /* COARSE band: gradient over 2*tscale cells (e = tscale*inv_n) */
                 precise float inv_n = 1.0 / float(n);
                 precise float lx = (float(i) + 0.5) * inv_n;
                 precise float ly = (float(j) + 0.5) * inv_n;
                 precise float lz = (float(k) + 0.5) * inv_n;
-                precise float e = 4.0 * inv_n;
+                precise float e = P.p_tscale * inv_n;
                 precise float gx = turb_noise(lx + e, ly, lz, P.p_turb_seed)
                                  - turb_noise(lx - e, ly, lz, P.p_turb_seed);
                 precise float gy = turb_noise(lx, ly + e, lz, P.p_turb_seed)
@@ -510,6 +517,35 @@ void main() {
                 uc[c * 3 + 0] += gy * 0.7 * ca * P.p_dt;
                 uc[c * 3 + 1] += -gx * 0.7 * ca * P.p_dt;
                 uc[c * 3 + 2] += (gx * 0.3 - gy * 0.3) * ca * P.p_dt;
+            }
+            /* wall STICKINESS — mirror of CPU pass 2: fluid cell with a solid
+             * neighbour in x loses tangential (y,z) velocity, etc. (0 = free-slip) */
+            if (P.p_stick > 0.0) {
+                precise float kt = 1.0 - P.p_stick;
+                /* clamped indices so every cidx is in range regardless of
+                 * short-circuit behaviour; the range flags gate the read */
+                uint im1 = i > 0u ? i - 1u : 0u, ip1 = i + 1u < n ? i + 1u : n - 1u;
+                uint jm1 = j > 0u ? j - 1u : 0u, jp1 = j + 1u < n ? j + 1u : n - 1u;
+                uint km1 = k > 0u ? k - 1u : 0u, kp1 = k + 1u < n ? k + 1u : n - 1u;
+                if ((i > 0u && solid[cidx(n, im1, j, k)] != 0u) ||
+                    (i + 1u < n && solid[cidx(n, ip1, j, k)] != 0u)) {
+                    uc[c * 3 + 1] *= kt; uc[c * 3 + 2] *= kt;
+                }
+                if ((j > 0u && solid[cidx(n, i, jm1, k)] != 0u) ||
+                    (j + 1u < n && solid[cidx(n, i, jp1, k)] != 0u)) {
+                    uc[c * 3 + 0] *= kt; uc[c * 3 + 2] *= kt;
+                }
+                if ((k > 0u && solid[cidx(n, i, j, km1)] != 0u) ||
+                    (k + 1u < n && solid[cidx(n, i, j, kp1)] != 0u)) {
+                    uc[c * 3 + 0] *= kt; uc[c * 3 + 1] *= kt;
+                }
+            }
+            /* DRAG — mirror of CPU pass 2 */
+            if (P.p_drag > 0.0) {
+                precise float dr = 1.0 / (1.0 + P.p_drag * P.p_dt);
+                uc[c * 3 + 0] *= dr;
+                uc[c * 3 + 1] *= dr;
+                uc[c * 3 + 2] *= dr;
             }
             precise float vcap = 0.45 * P.p_cell / P.p_dt;
             uc[c * 3 + 0] = clamp(uc[c * 3 + 0], -vcap, vcap);
