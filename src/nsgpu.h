@@ -95,7 +95,22 @@ typedef struct {
     VkDeviceMemory rb_mem;
     void*          rb_map;
     VkDeviceSize   rb_cap;
+    /* Per-frame-slot stats readback (interactive path). The compute writes the
+     * single stats SSBO buf[17] on every step, but with 2 frames in flight the
+     * previous frame's submission may still be writing it when the CPU reads
+     * after begin_frame's fence wait (that fence only guarantees the frame from
+     * 2 slots ago) -> torn/zero mass -> smoke_alive flapped -> smoke blink under
+     * input jitter. The frame cmd buffer therefore copies buf[17] into
+     * stats_rb[slot] (nsgpu_record_stats_copy) and the CPU reads only the slot
+     * whose fence was just waited on (nsgpu_mass_slot). Slot count = 2, matching
+     * the backend's VK_MAX_FRAMES_IN_FLIGHT. */
+    VkBuffer       stats_rb;
+    VkDeviceMemory stats_rb_mem;
+    void*          stats_rb_map;
+    bool           stats_rb_valid[2];
 } NsGpu;
+
+static inline bool nsgpu_stats_rb_alloc(NsGpu* restrict g);
 
 static inline uint32_t nsgpu_find_mem(VkPhysicalDevice phys, uint32_t bits, VkMemoryPropertyFlags want) {
     VkPhysicalDeviceMemoryProperties mp;
@@ -357,6 +372,7 @@ static inline bool nsgpu_alloc(NsGpu* restrict g, uint32_t n, const SmokeTile* r
     ok &= nsgpu_buffer(g, 16, sm, ssbo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     ok &= nsgpu_buffer(g, 17, 48, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    ok &= nsgpu_stats_rb_alloc(g);
     ok &= nsgpu_buffer(g, 18, sizeof(NsParams), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (!ok) return false;
@@ -649,10 +665,70 @@ static inline bool nsgpu_download(NsGpu* restrict g, SmokeTile* restrict out) {
 
 /** @brief Read the stats buffer (host-visible) — Q8 fixed-point mass for
  *         smoke_alive. Layout: int box[6] (0..23), uint maxv bits (24),
- *         uint mass_q (28) — see shaders/ns.comp Stats. */
+ *         uint mass_q (28) — see shaders/ns.comp Stats.
+ *         Headless/blocking path only: there the caller has waited for the
+ *         queue, so the single shared SSBO is safe to read directly. */
 static inline double nsgpu_mass(NsGpu* restrict g) {
     if (!g->map[17]) return 0.0;
     const uint32_t* s = (const uint32_t*)((const uint8_t*)g->map[17] + 28);
+    return (double)(*s) / 256.0;
+}
+
+/** @brief Create the per-slot stats readback buffer (2 slots x 64 B,
+ *         host-visible + coherent, TRANSFER_DST). Recreated on every alloc. */
+static inline bool nsgpu_stats_rb_alloc(NsGpu* restrict g) {
+    if (g->stats_rb_mem) {
+        if (g->stats_rb_map) vkUnmapMemory(g->dev, g->stats_rb_mem);
+        vkDestroyBuffer(g->dev, g->stats_rb, nullptr);
+        vkFreeMemory(g->dev, g->stats_rb_mem, nullptr);
+        g->stats_rb = VK_NULL_HANDLE; g->stats_rb_mem = VK_NULL_HANDLE; g->stats_rb_map = nullptr;
+    }
+    g->stats_rb_valid[0] = g->stats_rb_valid[1] = false;
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 2 * 64, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    if (vkCreateBuffer(g->dev, &bi, nullptr, &g->stats_rb) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(g->dev, g->stats_rb, &mr);
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = nsgpu_find_mem(g->phys, mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+    if (ai.memoryTypeIndex == UINT32_MAX) return false;
+    if (vkAllocateMemory(g->dev, &ai, nullptr, &g->stats_rb_mem) != VK_SUCCESS) return false;
+    if (vkBindBufferMemory(g->dev, g->stats_rb, g->stats_rb_mem, 0) != VK_SUCCESS) return false;
+    if (vkMapMemory(g->dev, g->stats_rb_mem, 0, 2 * 64, 0, &g->stats_rb_map) != VK_SUCCESS) return false;
+    memset(g->stats_rb_map, 0, 2 * 64);
+    return true;
+}
+
+/** @brief Record the copy of the stats SSBO into per-frame slot `slot` — call
+ *         in the frame cmd buffer right AFTER the NS step dispatches (and
+ *         reset), so the copy sees this frame's writes via the barrier. */
+static inline void nsgpu_record_stats_copy(NsGpu* restrict g, VkCommandBuffer cmd, uint32_t slot) {
+    if (!g->stats_rb || !g->buf[17]) return;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          1, &(VkMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT },
+                          1, &(VkBufferMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                              .buffer = g->buf[17], .offset = 0, .size = 48 },
+                          0, nullptr);
+    vkCmdCopyBuffer(cmd, g->buf[17], g->stats_rb, 1,
+                    &(VkBufferCopy){ .srcOffset = 0, .dstOffset = (VkDeviceSize)(slot & 1) * 64, .size = 48 });
+    g->stats_rb_valid[slot & 1] = true;
+}
+
+/** @brief Mass from the per-slot readback — call on the CPU only after the
+ *         host waited this slot's in-flight fence (renderer_begin_frame): the
+ *         only other in-flight submission writes the OTHER slot, so this read
+ *         cannot race the compute. Returns 0 until the slot was written once. */
+static inline double nsgpu_mass_slot(const NsGpu* restrict g, uint32_t slot) {
+    if (!g->stats_rb_map || !g->stats_rb_valid[slot & 1]) return 0.0;
+    const uint32_t* s = (const uint32_t*)((const uint8_t*)g->stats_rb_map + (slot & 1) * 64 + 28);
     return (double)(*s) / 256.0;
 }
 
@@ -669,6 +745,12 @@ static inline void nsgpu_destroy(NsGpu* restrict g) {
         if (g->rb_map) vkUnmapMemory(g->dev, g->rb_mem);
         vkDestroyBuffer(g->dev, g->rb, nullptr);
         vkFreeMemory(g->dev, g->rb_mem, nullptr);
+    }
+    if (g->stats_rb_mem) {
+        if (g->stats_rb_map) vkUnmapMemory(g->dev, g->stats_rb_mem);
+        vkDestroyBuffer(g->dev, g->stats_rb, nullptr);
+        vkFreeMemory(g->dev, g->stats_rb_mem, nullptr);
+        g->stats_rb = VK_NULL_HANDLE; g->stats_rb_mem = VK_NULL_HANDLE; g->stats_rb_map = nullptr;
     }
     if (g->noise_img) {
         vkDestroySampler(g->dev, g->noise_sampler, nullptr);

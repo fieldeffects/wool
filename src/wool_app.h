@@ -11,6 +11,8 @@
  *
  * Debug hooks (env): WOOL_WIN=WxH, WOOL_LOG=<path>, WOOL_PROFILE=1,
  *   WOOL_TEST_QUIT_AT=<frame>, WOOL_DUMP_FRAME=<path>, WOOL_MESH_SW=1,
+ *   WOOL_DUMP_GPU=<path> (presented-image readback; a %d in the path dumps
+ *   every frame as separate files),
  *   WOOL_LOAD=<effect.scm>, WOOL_TRIGGER_AT=<sx,sy> (screen point, frame 5),
  *   WOOL_EFFECT=<name> (save/load file name under <exe>/effects/),
  *   WOOL_SMOKE_TRACE=1 (per-frame smoke alive/on/mass line in the log),
@@ -273,7 +275,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
              * intermittently see 0 -> smoke_alive flapped -> smoke blinked).
              * Cache it here; wool_smoke_mass() consumes the cache. */
             if (ed.use_gpu && ed.sim_on_gpu)
-                ed.gpu_mass = preview_gpu_sim_mass(&ed.gpu);
+                ed.gpu_mass = preview_gpu_sim_mass(&ed.gpu, ed.renderer.current_frame);
 #endif
         }
         if (scene) {
@@ -433,14 +435,18 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                                 .commandBufferCount = 1, .pCommandBuffers = &c2 }, VK_NULL_HANDLE);
                             vkQueueWaitIdle(rc->graphics_queue);
                             vkFreeCommandBuffers(dev, rc->command_pool, 1, &c2);
-                            FILE* fp = fopen(gp, "wb");
+                            char gpf[1200];
+                            if (strchr(gp, '%'))   /* WOOL_DUMP_GPU=.../f%04d.ppm dumps every frame */
+                                snprintf(gpf, sizeof gpf, gp, frame_no);
+                            else
+                                snprintf(gpf, sizeof gpf, "%s", gp);
+                            FILE* fp = fopen(gpf, "wb");
                             if (fp) {
                                 fprintf(fp, "P6\n%u %u\n255\n", iw, ih);
                                 const uint8_t* px = (const uint8_t*)rmap;
                                 for (uint32_t i = 0; i < iw * ih; ++i)
                                     fwrite(&px[i * 4], 1, 3, fp);
                                 fclose(fp);
-                                WOOL_ERR("[wool] dumped swapchain image to %s\n", gp);
                             }
                         }
                         vkUnmapMemory(dev, rbm);

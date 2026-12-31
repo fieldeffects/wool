@@ -1070,7 +1070,7 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
      *     so preview_gpu_sim_step only stashes NsParams; the cmd buffer is
      *     recording now, so the compute passes go here, before the render
      *     passes of this same command buffer) --- */
-    if (g->ns_ready && g->ns_alloc && (g->ns_pending_n > 0 || g->ns_reset_pending)) {
+    if (g->ns_ready && g->ns_alloc) {
         /* Cross-frame WAR guard: this frame's compute WRITES the sim SSBOs
          * that the PREVIOUS frame's smoke pass may still be reading (2 frames
          * in flight; queue submissions may overlap and the in-frame barrier
@@ -1078,24 +1078,38 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
          * slot's fence before recording the writes; on timeout DEFER the
          * steps to the next frame — the smoke pass then reads the older,
          * still-valid state, so the sim lags a frame instead of tearing. */
-        if (pg_wait_frames_except(ctx, f, 1000000000ull) == VK_SUCCESS) {
+        const bool war_ok = pg_wait_frames_except(ctx, f, 1000000000ull) == VK_SUCCESS;
+        if (g->ns_pending_n > 0 || g->ns_reset_pending) {
+            if (war_ok) {
 #if defined(WOOL_PERF)
-            const double nr0 = ns_now_ms();
+                const double nr0 = ns_now_ms();
 #endif
-            if (g->ns_reset_pending) {
-                nsgpu_record_reset(&g->ns, cmd, &g->ns_reset_params);
-                g->ns_reset_pending = false;
+                if (g->ns_reset_pending) {
+                    nsgpu_record_reset(&g->ns, cmd, &g->ns_reset_params);
+                    g->ns_reset_pending = false;
+                }
+                for (int si = 0; si < g->ns_pending_n; ++si)
+                    nsgpu_record_step(&g->ns, cmd, &g->ns_pending[si]);
+                g->ns_pending_n = 0;
+#if defined(WOOL_PERF)
+                g->ns_record_ms = ns_now_ms() - nr0;
+                WOOL_PERF_LOG("[perf] smoke_gpu_record %.3f ms (host dispatch recording)", g->ns_record_ms);
+#endif
+            } else {
+                WOOL_LOG("[wool] NS sim steps deferred (previous frame still in flight) — reading last state\n");
             }
-            for (int si = 0; si < g->ns_pending_n; ++si)
-                nsgpu_record_step(&g->ns, cmd, &g->ns_pending[si]);
-            g->ns_pending_n = 0;
-#if defined(WOOL_PERF)
-            g->ns_record_ms = ns_now_ms() - nr0;
-            WOOL_PERF_LOG("[perf] smoke_gpu_record %.3f ms (host dispatch recording)", g->ns_record_ms);
-#endif
-        } else {
-            WOOL_LOG("[wool] NS sim steps deferred (previous frame still in flight) — reading last state\n");
         }
+        /* Refresh THIS frame slot's stats readback EVERY frame (not only on
+         * step frames — at 60 fps vs the 30 Hz sim, half the frames have no
+         * pending steps, and skipping the copy there left alternate slots
+         * unwritten -> mass read 0 on those frames -> smoke_alive flapped).
+         * Under the same WAR guard: the other slot's submission is complete,
+         * so copying buf[17] here cannot race its compute writes; the in-cmd-
+         * buffer barrier in nsgpu_record_stats_copy covers this frame's own
+         * steps. The CPU reads only the slot whose fence begin_frame waited
+         * on, so the host read is race-free too. */
+        if (war_ok)
+            nsgpu_record_stats_copy(&g->ns, cmd, f);
     } else {
         g->ns_pending_n = 0;
     }
@@ -1444,11 +1458,14 @@ static inline void preview_gpu_sim_reset(PreviewGpu* restrict g, const SmokeTile
 }
 /* mass/alive read the GPU stats buffer (host-visible) — one frame of lag is
  * fine for the fade-out threshold */
-static inline bool preview_gpu_sim_alive(const PreviewGpu* restrict g) {
-    return g->ns_sim_used && nsgpu_mass((NsGpu*)&g->ns) > 1.0;
+static inline bool preview_gpu_sim_alive(const PreviewGpu* restrict g, uint32_t slot) {
+    return g->ns_sim_used && nsgpu_mass_slot((NsGpu*)&g->ns, slot) > 1.0;
 }
-static inline double preview_gpu_sim_mass(const PreviewGpu* restrict g) {
-    return g->ns_sim_used ? nsgpu_mass((NsGpu*)&g->ns) : 0.0;
+/* slot = the frame slot whose in-flight fence renderer_begin_frame just waited
+ * on — reading that slot's stats readback cannot race the other in-flight
+ * frame's compute (it writes the other slot) */
+static inline double preview_gpu_sim_mass(const PreviewGpu* restrict g, uint32_t slot) {
+    return g->ns_sim_used ? nsgpu_mass_slot((NsGpu*)&g->ns, slot) : 0.0;
 }
 
 #endif /* WOOL_RENDERER_VULKAN */
