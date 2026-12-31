@@ -44,7 +44,7 @@
 
 ;; Material table: (id red green blue roughness metallic emissive).
 ;; roughness 0 = mirror-sharp specular, 1 = diffuse-only.
-;; Id 7 is wool's EMISSIVE slot: the blast core renders through the regular
+;; Id 7 is wool's EMISSIVE slot (unlit albedo add);
 ;; mesh path with emissive strength 1 (unlit); this is wool's answer to the
 ;; open decision "emissive material representation in loom's PBR-lite table" —
 ;; an extra emissive term in the material uniform, albedo added unlit.
@@ -56,7 +56,7 @@
     (list 4 1.00 0.80 0.42 0.60 0.0 0.0)   ; amber
     (list 5 0.97 0.55 0.42 0.50 0.0 0.0)   ; coral
     (list 6 0.51 1.00 0.85 0.35 0.6 0.0)   ; chrome mint
-    (list 7 1.00 0.85 0.55 0.40 0.0 1.0)   ; EMISSIVE (blast core)
+    (list 7 1.00 0.85 0.55 0.40 0.0 1.0)   ; EMISSIVE slot
   ))
 
 ;; Smoke noise volume (exported as a .plane stack; generated from this seed

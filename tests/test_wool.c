@@ -49,8 +49,7 @@ static void test_effect_roundtrip(void) {
     a.light.ox = -3.25f; a.light.oz = 4.5f;
     { const float tv[] = { 0.0f, 7.5f, 0.33f, 2.25f, 0.9f, 0.1f, 1.0f, 0.0f };
       wcurve_init(&a.light.intensity, 4, tv); }
-    a.blast.noise_amp = 1.7f; a.blast.stretch = 2.6f; a.blast.noise_seed = 999u;
-    a.sparks.count = 321; a.sparks.gravity = 12.5f; a.sparks.size = 0.77f;
+    a.smoke.iterations = 33; a.smoke.vorticity = 0.51f; a.smoke.temperature = 2.5f;
     a.smoke.grid = 48; a.smoke.steps = 24; a.smoke.dissipation = 0.77f;
     a.smoke.buoyancy = 3.3f; a.smoke.expansion = 0.9f;
     { const float tv[] = { 0.1f, 0.5f, 0.5f, 1.0f };
@@ -59,7 +58,7 @@ static void test_effect_roundtrip(void) {
 
     CHECK(effect_save(&a, "test-save/fx.scm"), "effect_save wrote test-save/fx.scm");
     effect_defaults(&b);
-    b.sparks.count = 1;   /* different from a */
+    b.smoke.iterations = 1;   /* different from a */
     CHECK(effect_load(&b, "test-save/fx.scm", s7), "effect_load parsed test-save/fx.scm");
     CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "round-trip is bit-identical (all fields incl. curves)");
     /* version gate: a file with version 2 must be rejected */
@@ -72,6 +71,25 @@ static void test_effect_roundtrip(void) {
         c.smoke.dissipation = 9.0f;
         CHECK(!effect_load(&c, "test-save/fx_v2.scm", s7), "version-2 table rejected");
         CHECK(c.smoke.dissipation == 9.0f, "rejected load left the effect untouched");
+    }
+    /* removed-layer blocks: an old v1 file carrying (blast …) / (sparks …)
+     * must still load unchanged — the blocks are ignored (version stays 1) */
+    {
+        FILE* f = fopen("test-save/fx_old.scm", "wb");
+        fprintf(f, "((version 1) (name \"old\")\n"
+                   " (blast (enabled 1) (lifetime 0.5) (radius ((0 6) (1 0))))\n"
+                   " (sparks (enabled 1) (count 220) (seed 777) (gravity 9))\n"
+                   " (light (lifetime 2.5)) (smoke (grid 48) (solver curl)))\n");
+        fclose(f);
+        Effect c;
+        effect_defaults(&c);
+        c.smoke.dissipation = 9.0f;
+        CHECK(effect_load(&c, "test-save/fx_old.scm", s7), "old file with (blast)/(sparks)/(solver curl) loads");
+        CHECK(c.smoke.dissipation == 9.0f, "untouched keys keep their prior values");
+        CHECK(strcmp(c.name, "old") == 0 && c.light.lifetime == 2.5f,
+              "known keys applied, removed blocks ignored");
+        CHECK(c.smoke.grid == 48,
+              "smoke keys applied (grid 48); the (solver curl) key is ignored (NS only)");
     }
     s7_free(s7);
 }
@@ -96,11 +114,10 @@ static void test_default_preset(void) {
     memset(&a, 0, sizeof a);
     memset(&b, 0, sizeof b);
     effect_defaults(&a);
-    a.sparks.count = 1;   /* different from the preset */
+    a.smoke.iterations = 1;   /* different from the preset */
     CHECK(effect_load(&a, p, s7), "effect_load parsed the bundled preset %s", p);
     CHECK(strcmp(a.name, "mushroom_ns") == 0, "preset name is mushroom_ns (got %s)", a.name);
     /* the v2 showcase keys */
-    CHECK(a.smoke.solver == WOOL_SOLVER_NS, "preset solver = ns");
     CHECK(a.smoke.mode == WOOL_SMOKE_MUSHROOM, "preset mode = mushroom");
     CHECK(a.smoke.has_hot == 1, "preset authors a hot tint");
     CHECK(a.smoke.obstacles == 1, "preset obstacles = 1 (terrain coupling)");
@@ -113,7 +130,7 @@ static void test_default_preset(void) {
     wf_mkdir("test-save");
     CHECK(effect_save(&a, "test-save/preset.scm"), "effect_save wrote test-save/preset.scm");
     effect_defaults(&b);
-    b.sparks.count = 1;
+    b.smoke.iterations = 1;
     CHECK(effect_load(&b, "test-save/preset.scm", s7), "preset re-load parsed");
     CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "preset save->load is bit-identical");
     s7_free(s7);
@@ -146,95 +163,6 @@ static void test_curves(void) {
     CHECK(sorted, "control points sorted by t after init (0.8,0.2,0.0 -> 0,0.2,0.8)");
 }
 
-/* --- smoke tile advection sanity ---------------------------------------------------- */
-
-static void test_smoke(void) {
-    printf("[smoke] advection sanity: dissipation, conservation, closed boundaries\n");
-    const uint32_t n = 48;
-    float bmin[3] = { -10, -10, 0 }, bmax[3] = { 10, 10, 20 };
-    NoiseVol nv;
-    noisevol_generate(&nv, 32, 4242u);
-    FxSmoke fx;
-    memset(&fx, 0, sizeof fx);
-    fx.buoyancy = 2.0f;
-    fx.dissipation = 0.0f;
-
-    /* (a) zero velocity + zero forces => advection is identity: mass bitwise constant */
-    {
-        SmokeTile s;
-        smoke_init(&s, n, bmin, bmax, 1u);
-        const float org[3] = { 0, 0, 8 };
-        smoke_inject(&s, org, 4.0f, 1.0f, 0.016f, 0.0f);   /* speed 0 -> vel stays 0 */
-        fx.buoyancy = 0.0f;
-        const double m0 = smoke_mass(&s);
-        for (int k = 0; k < 10; ++k) smoke_step(&s, &fx, 1.0f / 60.0f, nullptr);  /* no forces at all */
-        const double m1 = smoke_mass(&s);
-        CHECK(m1 == m0, "zero-force steps conserve mass bitwise (%.3f -> %.3f)", m0, m1);
-        smoke_free(&s);
-    }
-    /* (b) dissipation > 0 => mass strictly decreases */
-    {
-        SmokeTile s;
-        smoke_init(&s, n, bmin, bmax, 1u);
-        const float org[3] = { 0, 0, 8 };
-        smoke_inject(&s, org, 4.0f, 1.0f, 0.016f, 0.0f);
-        fx.buoyancy = 0.0f;
-        fx.dissipation = 0.5f;
-        const double m0 = smoke_mass(&s);
-        double prev = m0;
-        bool mono = true;
-        for (int k = 0; k < 20; ++k) {
-            smoke_step(&s, &fx, 1.0f / 60.0f, nullptr);  /* dissipation only, no forces */
-            const double m = smoke_mass(&s);
-            if (m >= prev) mono = false;
-            prev = m;
-        }
-        CHECK(mono && prev < m0, "dissipation strictly decreases mass (%.3f -> %.3f)", m0, prev);
-        smoke_free(&s);
-    }
-    /* (c) closed boundaries: a uniform flux driven INTO the tile wall must not
-     * create or destroy mass — the backtrace mirror-folds at the boundary, so
-     * net flux across it is zero. (A radial outflow is divergent and
-     * semi-Lagrangian legitimately gains mass under divergence — that is
-     * interpolation, not a boundary leak, so it is not what this pins.) */
-    {
-        SmokeTile s;
-        smoke_init(&s, n, bmin, bmax, 1u);
-        const float org[3] = { 0, 0, 8 };
-        smoke_inject(&s, org, 6.0f, 2.0f, 0.016f, 0.0f);
-        const size_t n3 = (size_t)n * n * n;
-        for (size_t i = 0; i < n3; ++i) {   /* uniform +x flux toward the wall */
-            s.vel[i * 3 + 0] = 12.0f; s.vel[i * 3 + 1] = 0.0f; s.vel[i * 3 + 2] = 0.0f;
-        }
-        fx.buoyancy = 0.0f;
-        fx.dissipation = 0.0f;
-        const double m0 = smoke_mass(&s);
-        double m1 = m0;
-        double wall_max = 0.0;
-        for (int k = 0; k < 100; ++k) {
-            smoke_step(&s, &fx, 1.0f / 60.0f, nullptr);
-            m1 = smoke_mass(&s);
-            const uint32_t nn = s.n;
-            double cs47 = 0;
-            for (uint32_t z = 0; z < nn; ++z)
-                for (uint32_t y = 0; y < nn; ++y)
-                    cs47 += s.density[(z * nn + y) * nn + (nn - 1)];
-            if (cs47 > wall_max) wall_max = cs47;
-        }
-        /* Backward semi-Lagrangian never CREATES mass at a closed (mirror-
-         * folded) boundary — that was the clamp bug. It does shed the
-         * downstream boundary layer (width v*dt) at the wall, so retention
-         * is bounded loosely; the wall column must have received mass. */
-        CHECK(m1 <= m0 * 1.02 && m1 >= 0.0,
-              "closed boundaries: no mass created (%.3f -> %.3f)", m0, m1);
-        CHECK(wall_max > m0 * 0.01,
-              "closed boundaries: blob transported into the wall column (wall peak %.1f of %.1f)",
-              wall_max, m0);
-        smoke_free(&s);
-    }
-    noisevol_free(&nv);
-}
-
 /* --- v2 Navier–Stokes solver --------------------------------------------------------- */
 
 static void test_ns(void) {
@@ -247,7 +175,6 @@ static void test_ns(void) {
     effect_defaults(&e);
     e.smoke.buoyancy = 2.2f;
     e.smoke.dissipation = 0.0f;
-    e.smoke.solver = WOOL_SOLVER_NS;
     e.smoke.vorticity = 0.15f;
     e.smoke.perturb = 0.2f;
 
@@ -542,19 +469,18 @@ static void test_ns(void) {
         {
             Effect d;
             effect_defaults(&d);   /* the solver-default fallbacks */
-            CHECK(e.smoke.solver == d.smoke.solver && e.smoke.iterations == d.smoke.iterations &&
+            CHECK(e.smoke.iterations == d.smoke.iterations &&
                   e.smoke.vorticity == d.smoke.vorticity && e.smoke.temperature == d.smoke.temperature &&
                   e.smoke.obstacles == 1 && e.smoke.mode == WOOL_SMOKE_BURST &&
                   e.smoke.perturb == d.smoke.perturb && e.smoke.perturb_seed == 20260130u &&
                   e.smoke.has_hot == 0 &&
                   e.smoke.buoyancy == 2.2f && e.smoke.grid == 64,
-                  "missing v2 keys fall back to solver defaults (ns/%u/obst=1/burst), old keys kept",
+                  "missing v2 keys fall back to solver defaults (%u iters/obst=1/burst), old keys kept",
                   d.smoke.iterations);
         }
-        /* new keys round-trip: curl + mushroom + hot tint */
+        /* new keys round-trip: mushroom + hot tint */
         Effect a, b;
         effect_defaults(&a);
-        a.smoke.solver = WOOL_SOLVER_CURL;
         a.smoke.mode = WOOL_SMOKE_MUSHROOM;
         a.smoke.has_hot = 1;
         a.smoke.hot[0] = 1.0f; a.smoke.hot[1] = 0.45f; a.smoke.hot[2] = 0.1f;
@@ -563,7 +489,7 @@ static void test_ns(void) {
         CHECK(effect_save(&a, "test-save/v2keys.scm"), "effect_save wrote v2 keys");
         effect_defaults(&b);
         CHECK(effect_load(&b, "test-save/v2keys.scm", s7), "effect_load read v2 keys");
-        CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "v2 keys round-trip bit-identical (curl/mushroom/hot/40)");
+        CHECK(memcmp(&a, &b, sizeof(Effect)) == 0, "v2 keys round-trip bit-identical (mushroom/hot/40)");
         s7_free(s7);
     }
     noisevol_free(&nv);
@@ -803,7 +729,6 @@ int main(void) {
     test_effect_roundtrip();
     test_default_preset();
     test_curves();
-    test_smoke();
     test_ns();
     test_noise_volume();
     test_field_plane();

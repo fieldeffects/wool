@@ -12,13 +12,12 @@ wool window
 │ sidebar │ stats │  ┌─ fixed ortho ISOMETRIC viewport ─┐ │
 │ toggles │ scene │  │  generated test scene: loom-style │ │
 │         │ LIGHT │  │  fractal-noise terrain block + a   │ │
-│         │ BLAST │  │  .manifold prop, extracted with    │ │
-│         │ SPARKS│  │  Surface Nets, rendered with loom's │ │
-│         │ SMOKE │  │  mesh pipeline (sun + point lights,│ │
+│         │ SMOKE │  │  Surface Nets, rendered with loom's │ │
+│         │         │  │  mesh pipeline (sun + point lights,│ │
 │         │         │  │  Lambert + Blinn-Phong PBR-lite,   │ │
 │         │         │  │  one shadow map, MSAA) + the       │ │
-│         │         │  │  effect overlay (blast / sparks / │ │
-│         │         │  │  smoke raymarch)                   │ │
+│         │         │  │  effect overlay (smoke            │ │
+│         │         │  │  raymarch)                         │ │
 │         │ rack    │  └────────────────────────────────┘ │
 │         │ panels  │   TRIGGER button or click-in-viewport│
 └────────────────────────────────────────────────────┘
@@ -41,21 +40,18 @@ the last trigger point), a **T** scrub slider (the analytic layers evaluate
 at any t; the smoke tile re-seeks by fixed-step fast-forward), and a
 **RETRIGGER** toggle (on: a new trigger replaces the playing effect; off:
 the click is ignored while one plays — wool is single-instance). The LIGHT
-panel has per-channel **colour ramp** curves (cr/cg/cb), the BLAST panel a
-**RISE** curve (fireball z-offset over lifetime) + LIFE, and the SMOKE
+panel has per-channel **colour ramp** curves (cr/cg/cb), and the SMOKE
 panel a **SIZE** slider (`scale` — grows the tile box and the injection
 sphere together, so the whole cloud scales).
 
 ### Effect model — stage 1: a rack, not a node editor
 
-An effect is a time-parameterized composition of four layers, each driven by
+An effect is a time-parameterized composition of two layers, each driven by
 curves and sliders (`src/effect.h`):
 
 | layer | what it is |
 |-------|-----------|
 | **Light** | one transient point light: colour, intensity curve over lifetime, radius/attenuation, position offset. Drives the preview's point-light path (`r=1` is exactly loom's attenuation). |
-| **Blast core** | a small dynamic mesh (analytic sphere deformed by the noise volume) scaled along a radius curve, rendered through the regular mesh path with an **emissive material** (id 7) so world lighting + the light layer illuminate around it. |
-| **Sparks** | GPU-analytic particles: spawn state seeded from the blast noise seed; `p += v·t`, `v.z −= g·t²` computed **in the shader** from spawn state — zero per-frame CPU update. Emissive soft-round billboards, no textures. |
 | **Smoke** | the volumetric layer (see the carve-out below). |
 
 Each curve is a small editor widget (drag control points, cubic Catmull-Rom).
@@ -80,9 +76,7 @@ overlay**, which must remain a separate pass with its own pipeline:
   smoke flows around the crystal prop, pools in craters, pours over ledges.
   Emission modes: `burst` | `plume` | `mushroom` (hot compact burst + short
   stem — the cap is a Rayleigh–Taylor vortex ring, seeded by `(perturb …)`
-  noise and stalling against the warmer ambient aloft). The cheap v1 model
-  survives as `(solver curl)` — in loom that is the far-field LOD impostor
-  while near effects run full NS. The sim runs at a fixed 30 Hz on GPU
+  noise and stalling against the warmer ambient aloft). The sim runs at a fixed 30 Hz on GPU
   compute (identical dispatches mirrored op-for-op on the CPU headless path);
 - an effects-local **raymarch** of the tile per pixel with a bounded step
   count, sampling light **analytically** (light colour × distance falloff +
@@ -106,7 +100,7 @@ The **default effect is the bundled v2 preset `mushroom_ns`**
 (`assets/effects/mushroom_ns.scm`, copied next to the binary at build time and
 seeded into `<exe>/effects/` on first run; loaded at startup unless
 `WOOL_LOAD=<path>` / `WOOL_EFFECT=<name>` override). It showcases the v2
-solver keys: `(solver ns) (mode mushroom) (hot …) (obstacles 1) (iterations 60)
+solver keys: `(mode mushroom) (hot …) (obstacles 1) (iterations 60)
 (vorticity …) (temperature …) (perturb …) (perturb-seed …)`.
 
 ```scheme
@@ -115,17 +109,12 @@ solver keys: `(solver ns) (mode mushroom) (hot …) (obstacles 1) (iterations 60
  (light (enabled 1) (lifetime 1.2) (color 1.0 0.55 0.2)
         (intensity ((0 9) (0.15 4) (1 0))) (radius 10) (offset (0 0 1.5))
         (cr ((0 1) (1 1))) (cg ((0 1) (1 1))) (cb ((0 1) (1 1))))  ; colour ramps
- (blast (enabled 1) (lifetime 0.8) (radius ((0 0.5) (0.12 7) (0.5 2) (1 0)))
-        (noise 0.6) (seed 20260101) (stretch 1.8) (color 1.0 0.8 0.4)
-        (rise ((0 0) (1 0))))                                     ; z-offset curve
- (sparks (enabled 1) (lifetime 1.5) (count 220) (speed ((0 14) (1 6)))
-         (gravity 9) (size 0.35) (seed 777) (color 1.0 0.7 0.3))
  (smoke (enabled 1) (lifetime 3) (emission ((0 1) (0.3 0.6) (1 0)))
         (buoyancy 2.2) (dissipation 0.35) (expansion 0.5) (scale 1)
         (grid 64) (steps 32) (seed 4242) (color 0.25 0.24 0.26)
         ;; v2 solver keys — ALL OPTIONAL, version stays 1, old files load
-        ;; unchanged (missing keys keep the solver defaults):
-        (solver ns)            ; ns | curl (v1 fake — loom's far-field LOD impostor)
+        ;; unchanged (missing keys keep the solver defaults; a (solver …)
+        ;; key in an old file is ignored — NS is the only solver):
         (iterations 60)        ; Jacobi pressure iterations
         (vorticity 0.15)       ; confinement strength
         (temperature 1.0)      ; temperature scale driving buoyancy
@@ -134,8 +123,9 @@ solver keys: `(solver ns) (mode mushroom) (hot …) (obstacles 1) (iterations 60
         (mode burst)           ; burst | plume | mushroom
         (perturb 0.2)          ; injection noise amplitude (RT seeding)
         (perturb-seed 20260130)))
- ;; (scale …) on smoke, (rise …) on blast and (cr/cg/cb …) on light are also
- ;; optional keys (defaults 1 / flat 0 / flat 1) — same version-1 rule.
+ ;; (scale …) on smoke and (cr/cg/cb …) on light are also optional keys
+ ;; (defaults 1 / flat 1) — same version-1 rule. (blast …) / (sparks …)
+ ;; blocks in old files are ignored (those layers were removed).
 ```
 
 An association list with `(version 1)` first, named blocks per layer, curves
@@ -149,8 +139,7 @@ flags + filename body per the PLANE convention).
 
 Wool **never writes loom's data structures**. Loom's loader (a small, separate
 PR to loom) reads the s7 table and evaluates the curves in C — light slot
-values over lifetime, blast mesh transform, spark spawn state, smoke tile
-spawning. **Per-frame evaluation in C, parameters in s7** — the standard loom
+values over lifetime, smoke tile spawning. **Per-frame evaluation in C, parameters in s7** — the standard loom
 split. The moment loom's loader exists, a saved wool effect must play in loom
 with visually identical timing and palette.
 
@@ -185,7 +174,7 @@ submodules — no system SDK. First run generates `assets/noise3d/` (the
   channel test, conservation, emission modes, old-file load + v2 round-trip.
 - `wool --headless` — builds the UI through the s7 layout, generates the
   fixed-seed scene, triggers the effect at the viewport centre, renders with
-  the software path, writes `wool_headless.ppm` (blast peak) and
+  the software path, writes `wool_headless.ppm` (emission peak) and
   `wool_headless_smoke.ppm` — plus three v2 golden captures, each with
   field-level CHECK evidence: `wool_headless_crater.ppm` (smoke pools in a
   dug crater), `wool_headless_split.ppm` (smoke splits around the crystal
@@ -214,16 +203,16 @@ src/geom.h        loom-identical iso camera rows, lights, materials, picking
 src/wmesh.h       WVertex (64 B, loom's SNVertex layout) + WMesh
 src/wfield.h      dense SDF tile: noise, terrain, brushes, exact EDT SDF,
                   snets extraction, .plane stack IO, .manifold prop IO
-src/effect.h      curves + 4 layers + play state + s7 export/import
+src/effect.h      curves + 2 layers + play state + s7 export/import
 src/smoke.h       noise volume (.plane stack) + density tile + advection + CPU raymarch
 src/viewport.h    ST_VIEWPORT plugin (bg/grid/markers + sw overlay hook)
 src/curveview.h   ST_CURVE plugin (the curve editor widget)
-src/preview_sw.h  software raster + blast builder + spark billboards (headless/fallback)
-src/preview_gpu.h Vulkan preview: loom's mesh pipeline + spark/smoke overlay passes
+src/preview_sw.h  software raster + smoke overlay (headless/fallback)
+src/preview_gpu.h Vulkan preview: loom's mesh pipeline + smoke overlay pass
 src/wool.h/.h     app state, s7 UI build, scene, rack, events, run loop, headless
 src/nsgpu.h       v2 NS smoke on GPU compute (headless device or the renderer's)
 src/*.scm         UI in s7: common/palette/tuning + one module per panel + init
-shaders/          layer/line (field backend) + mesh/shadow/overlay + spark/smoke
+shaders/          layer/line (field backend) + mesh/shadow/overlay + smoke
                   + ns.comp (the v2 solver, pass per push constant)
 tests/test_wool.c wool-tests
 utility/make_prop.c  authors assets/prop/crystal.manifold
@@ -236,8 +225,6 @@ docs/perf-v2.md   measured v2 budgets: 64³/96³ x iterations, GPU phases, parit
   (docs/perf-v2.md): 64³ GPU step 1.7–1.8 ms ≤ 3 ms at 30 Hz, raymarch step
   count 32 unchanged; 96³ is 5.3 ms (over budget) and stays a user option,
   not the default — the vortex ring reads at both (golden captures).
-- Sparks in loom's 4-point-light budget vs. purely emissive overlay —
-  currently purely emissive.
 - Emissive representation in loom's PBR-lite table — wool uses an extra
   `emis` term in the material uniform (id 7); loom's loader PR should adopt
   the same convention.

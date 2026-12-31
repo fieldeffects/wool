@@ -162,7 +162,7 @@ elseif(WOOL_RENDERER STREQUAL "vulkan")
 
     # Compile GLSL shaders to SPIR-V at build time using the glslang binary
     # built from the submodule. The backend #embeds the layer/line .spv files;
-    # wool's preview pipeline #embeds mesh/shadow/overlay/spark/smoke .spv,
+    # wool's preview pipeline #embeds mesh/shadow/overlay/smoke .spv,
     # and the v2 NS smoke solver #embeds ns.comp.spv (src/nsgpu.h).
     set(SHADER_DIR ${CMAKE_SOURCE_DIR}/shaders)
     set(SHADER_SOURCES
@@ -175,8 +175,6 @@ elseif(WOOL_RENDERER STREQUAL "vulkan")
         ${SHADER_DIR}/shadow.vert
         ${SHADER_DIR}/overlay.vert
         ${SHADER_DIR}/overlay.frag
-        ${SHADER_DIR}/spark.vert
-        ${SHADER_DIR}/spark.frag
         ${SHADER_DIR}/smoke.vert
         ${SHADER_DIR}/smoke.frag
         ${SHADER_DIR}/ns.comp
@@ -331,7 +329,7 @@ elseif(MSVC)
 endif()
 
 # WOOL_PERF=ON — verbose [perf] logging into wool-debug.log: per-frame phase
-# totals and the effect-layer timings (smoke advect, raymarch, spark eval).
+# totals and the effect-layer timings (smoke advect, raymarch, NS step).
 # Compile-time switch, off by default; complements the runtime knob
 # WOOL_PROFILE=1 (periodic [prof] line).
 option(WOOL_PERF "Verbose perf logging in wool" OFF)

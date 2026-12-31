@@ -35,8 +35,6 @@
 (define mt-stats    #x03)
 (define mt-scene    #x04)
 (define mt-light    #x05)
-(define mt-blast    #x06)
-(define mt-sparks   #x07)
 (define mt-smoke    #x08)
 
 ;; CC — parameter type within a module.

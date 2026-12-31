@@ -76,8 +76,8 @@ typedef struct {
     float r, g, b;           ///< albedo 0..1
     float rough;             ///< 0 mirror .. 1 diffuse-only
     float metal;             ///< 0 dielectric .. 1 metal
-    float emis;              ///< emissive strength (wool extension: the blast core
-                             ///< and spark materials are unlit; see AGENTS.md
+    float emis;              ///< emissive strength (wool extension: the reserved
+                             ///< emissive material slot is unlit; see AGENTS.md
                              ///< "emissive representation" open decision)
 } WoolMaterial;
 
@@ -85,7 +85,7 @@ typedef struct {
 #define WOOL_MAT_MAX 8
 
 /** @brief Default material table (also the software palette fallback).
- *         Id 7 is wool's emissive slot (blast core); loom keeps it violet. */
+ *         Id 7 is wool's emissive slot; loom keeps it violet. */
 static inline void wool_materials_default(WoolMaterial mats[WOOL_MAT_MAX]) {
     memset(mats, 0, WOOL_MAT_MAX * sizeof(WoolMaterial));
     static const WoolMaterial def[WOOL_MAT_MAX] = {
@@ -96,7 +96,7 @@ static inline void wool_materials_default(WoolMaterial mats[WOOL_MAT_MAX]) {
         { 1.00f, 0.80f, 0.42f, 0.60f, 0.0f, 0.0f },   /* 4 amber         */
         { 0.97f, 0.55f, 0.42f, 0.50f, 0.0f, 0.0f },   /* 5 coral         */
         { 0.51f, 1.00f, 0.85f, 0.35f, 0.6f, 0.0f },   /* 6 chrome mint   */
-        { 1.00f, 0.85f, 0.55f, 0.40f, 0.0f, 1.0f },   /* 7 EMISSIVE slot (blast core) */
+        { 1.00f, 0.85f, 0.55f, 0.40f, 0.0f, 1.0f },   /* 7 EMISSIVE slot */
     };
     memcpy(mats, def, sizeof def);
 }
@@ -288,7 +288,7 @@ static inline bool wool_ray_aabb(const WoolRay* restrict r, const WoolAabb* rest
 /**
  * @brief Nearest ray/mesh hit over an array of meshes (Möller–Trumbore).
  *        Identical algorithm to loom's sw_pick. Wool's preview passes the world
- *        mesh plus the blast-core extra, so the click-to-trigger picks the
+ *        mesh, so the click-to-trigger picks the
  *        surface point under the cursor.
  * @return true on hit.
  */

@@ -99,14 +99,6 @@ static const char wool_fxlight_scm[] = {
     #embed "fxlight.scm"
     , 0
 };
-static const char wool_fxblast_scm[] = {
-    #embed "fxblast.scm"
-    , 0
-};
-static const char wool_fxsparks_scm[] = {
-    #embed "fxsparks.scm"
-    , 0
-};
 static const char wool_fxsmoke_scm[] = {
     #embed "fxsmoke.scm"
     , 0
@@ -133,14 +125,6 @@ static const char wool_icon_light_svg[] = {
     #embed "../assets/UI/icons/light.svg"
     , 0
 };
-static const char wool_icon_blast_svg[] = {
-    #embed "../assets/UI/icons/blast.svg"
-    , 0
-};
-static const char wool_icon_sparks_svg[] = {
-    #embed "../assets/UI/icons/sparks.svg"
-    , 0
-};
 static const char wool_icon_smoke_svg[] = {
     #embed "../assets/UI/icons/smoke.svg"
     , 0
@@ -152,8 +136,6 @@ static const char wool_icon_graph_svg[] = {
 static const struct { const char* name; const char* data; } wool_icons_svg[] = {
     { "mountain", wool_icon_mountain_svg },   /* SCENE toggle */
     { "light",    wool_icon_light_svg    },
-    { "blast",    wool_icon_blast_svg    },
-    { "sparks",   wool_icon_sparks_svg   },
     { "smoke",    wool_icon_smoke_svg    },
     { "graph",    wool_icon_graph_svg    },   /* STATS toggle */
 };
@@ -172,25 +154,22 @@ typedef struct {
     /* nodes + entities read back from init.scm */
     Node* viewport_node;
     Node* sidebar_node;
-    Node* stats_node, *scene_node, *light_node, *blast_node, *sparks_node, *smoke_node, *placeholder_node;
+    Node* stats_node, *scene_node, *light_node, *smoke_node, *placeholder_node;
     Entity* viewport;
     Entity* fps_box;
     Entity* stats_box;
-    Entity* sb[6];                 /* sidebar toggles: scene, light, blast, sparks, smoke, stats */
+    Entity* sb[4];                 /* sidebar toggles: scene, light, smoke, stats */
     Entity* sc_seed, *sc_regen, *sc_trig, *sc_save, *sc_load, *sc_terrain, *sc_name, *sc_retrig;
     Entity* sc_play, *sc_loop, *sc_time;   /* timeline: PLAY/PAUSE, LOOP, T scrub */
     Entity* lt_en, *lt_r, *lt_g, *lt_b, *lt_int_curve, *lt_radius, *lt_ox, *lt_oy, *lt_oz, *lt_life;
     Entity* lt_cr_curve, *lt_cg_curve, *lt_cb_curve;   /* light colour ramp */
-    Entity* bl_en, *bl_rad_curve, *bl_rise_curve, *bl_noise, *bl_seed, *bl_stretch, *bl_r, *bl_g, *bl_b, *bl_life;
-    Entity* sp_en, *sp_count, *sp_life, *sp_spd_curve, *sp_grav, *sp_size, *sp_seed, *sp_r, *sp_g, *sp_b;
     Entity* sm_en, *sm_life, *sm_emi_curve, *sm_buoy, *sm_diss, *sm_exp, *sm_scale, *sm_grid, *sm_steps, *sm_seed, *sm_r, *sm_g, *sm_b;
-    Entity* sm_solver, *sm_iter, *sm_vort, *sm_temp, *sm_obst, *sm_mode, *sm_pert, *sm_pseed, *sm_hoten, *sm_hotr, *sm_hotg, *sm_hotb;
+    Entity* sm_iter, *sm_vort, *sm_temp, *sm_obst, *sm_mode, *sm_pert, *sm_pseed, *sm_hoten, *sm_hotr, *sm_hotg, *sm_hotb;
     bool trig_was, regen_was, save_was, load_was, play_was;
     float tl_last, tl_pushed;     /* timeline scrub bookkeeping (T slider) */
 
     /* envelope widgets (field plugin owns the drag; host only maps values) */
-    WoolEnvBind env[8];            /* light.intensity/cr/cg/cb, blast.radius/rise,
-                                    * sparks.speed, smoke.emission */
+    WoolEnvBind env[5];            /* light.intensity/cr/cg/cb, smoke.emission */
 
     /* scene */
     WField world;
@@ -230,9 +209,6 @@ typedef struct {
     float smoke_alpha;          /* envelope-driven opacity in [0,1]; the smoke pass
                                  * scales extinction/emission by it, so the envelope
                                  * end point (default 0) fades the smoke to alpha==0 */
-    WSpark* sparks;
-    uint32_t spark_cap;
-    WMesh blast_mesh;
     char  effects_dir[1024];
     char  effect_name[64];
 
@@ -387,7 +363,7 @@ static inline void wool_read_palette(Wool* restrict ed) {
 
 /** @brief Push one Effect curve into its envelope widget as normalised points. */
 static inline void wool_env_push(Wool* restrict ed, int i) {
-    if (i < 0 || i >= 8) return;
+    if (i < 0 || i >= 5) return;
     WoolEnvBind* b = &ed->env[i];
     if (!b->e || !b->c) return;
     const WCurve* c = b->c;
@@ -403,7 +379,7 @@ static inline void wool_env_push(Wool* restrict ed, int i) {
 }
 
 static inline void wool_env_push_all(Wool* restrict ed) {
-    for (int i = 0; i < 8; ++i) wool_env_push(ed, i);
+    for (int i = 0; i < 5; ++i) wool_env_push(ed, i);
 }
 
 /** @brief Plugin change hook: a control point was dragged — write the normalised
@@ -426,9 +402,9 @@ static inline void wool_env_changed(Entity* restrict e, void* user) {
 
 /* --- sidebar toggle icons ------------------------------------------------------- */
 
-static Sprite g_sb_spr[6];       ///< one 2-frame sprite per sidebar toggle
-static bool   g_sb_spr_ok[6];
-static bool   g_sb_spr_icon[6];
+static Sprite g_sb_spr[4];       ///< one 2-frame sprite per sidebar toggle
+static bool   g_sb_spr_ok[4];
+static bool   g_sb_spr_icon[4];
 
 /** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
  *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG
@@ -500,8 +476,8 @@ static void wool_sidebar_build_sprite(Sprite* restrict spr, bool* restrict icon_
     }
 }
 
-/** @brief Attach one icon sprite per sidebar toggle (scene, light, blast,
- *         sparks, smoke, stats). Call once after the init.scm handles are
+/** @brief Attach one icon sprite per sidebar toggle (scene, light,
+ *         smoke, stats). Call once after the init.scm handles are
  *         read back and BEFORE the first frame is drawn — ST_SPRITE_CHECKBOX
  *         dereferences the sprite in its draw handler, so it must never be
  *         null once the entity exists. */
@@ -516,15 +492,13 @@ static void wool_sidebar_attach_sprite(Wool* restrict ed) {
     const uint32_t tint_off = wool_s7_color(ed->s7, "pal-icon-dim", 0x3A4E58FFu);
     const uint32_t tint_on = (uint32_t)GRAY;
     /* one sprite per toggle, icon by name */
-    const struct { Entity* box; const char* icon; } icons[6] = {
+    const struct { Entity* box; const char* icon; } icons[4] = {
         { ed->sb[0], "mountain" },   /* SCENE */
         { ed->sb[1], "light"    },
-        { ed->sb[2], "blast"    },
-        { ed->sb[3], "sparks"   },
-        { ed->sb[4], "smoke"    },
-        { ed->sb[5], "graph"    },   /* STATS */
+        { ed->sb[2], "smoke"    },
+        { ed->sb[3], "graph"    },   /* STATS */
     };
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (!icons[i].box) continue;
         wool_sidebar_build_sprite(&g_sb_spr[i], &g_sb_spr_icon[i],
                                   icons[i].icon, side, tint_off, tint_on);
@@ -535,7 +509,7 @@ static void wool_sidebar_attach_sprite(Wool* restrict ed) {
 }
 
 static void wool_sidebar_free_sprite(void) {
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (!g_sb_spr_ok[i]) continue;
         for (uint32_t f = 0; f < g_sb_spr[i].nframes; ++f)
             field_frame_flush(&g_sb_spr[i].data[f]);
@@ -574,8 +548,6 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
         { "src/stats.scm",      wool_stats_scm,        (s7_int)(sizeof(wool_stats_scm) - 1)       },
         { "src/scene.scm",      wool_scene_scm,         (s7_int)(sizeof(wool_scene_scm) - 1)       },
         { "src/fxlight.scm",    wool_fxlight_scm,       (s7_int)(sizeof(wool_fxlight_scm) - 1)     },
-        { "src/fxblast.scm",    wool_fxblast_scm,       (s7_int)(sizeof(wool_fxblast_scm) - 1)     },
-        { "src/fxsparks.scm",   wool_fxsparks_scm,      (s7_int)(sizeof(wool_fxsparks_scm) - 1)     },
         { "src/fxsmoke.scm",    wool_fxsmoke_scm,       (s7_int)(sizeof(wool_fxsmoke_scm) - 1)     },
         { "src/placeholder.scm", wool_placeholder_scm, (s7_int)(sizeof(wool_placeholder_scm) - 1) },
         { "src/init.scm",       wool_init_scm,          (s7_int)(sizeof(wool_init_scm) - 1)       },
@@ -597,8 +569,6 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_NODE(ed->stats_node, "wool-stats-node");
     WOOL_NODE(ed->scene_node, "wool-scene-node");
     WOOL_NODE(ed->light_node, "wool-light-node");
-    WOOL_NODE(ed->blast_node, "wool-blast-node");
-    WOOL_NODE(ed->sparks_node, "wool-sparks-node");
     WOOL_NODE(ed->smoke_node, "wool-smoke-node");
     WOOL_NODE(ed->placeholder_node, "wool-placeholder-node");
     #undef WOOL_NODE
@@ -609,10 +579,8 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->stats_box, "wool-stats-uid");
     WOOL_ENT(ed->sb[0], "wool-sb-scene-uid");
     WOOL_ENT(ed->sb[1], "wool-sb-light-uid");
-    WOOL_ENT(ed->sb[2], "wool-sb-blast-uid");
-    WOOL_ENT(ed->sb[3], "wool-sb-sparks-uid");
-    WOOL_ENT(ed->sb[4], "wool-sb-smoke-uid");
-    WOOL_ENT(ed->sb[5], "wool-sb-stats-uid");
+    WOOL_ENT(ed->sb[2], "wool-sb-smoke-uid");
+    WOOL_ENT(ed->sb[3], "wool-sb-stats-uid");
     WOOL_ENT(ed->sc_seed, "wool-sc-seed-uid");
     WOOL_ENT(ed->sc_regen, "wool-sc-regen-uid");
     WOOL_ENT(ed->sc_trig, "wool-sc-trig-uid");
@@ -637,26 +605,6 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->lt_cr_curve, "wool-lt-cr-curve-uid");
     WOOL_ENT(ed->lt_cg_curve, "wool-lt-cg-curve-uid");
     WOOL_ENT(ed->lt_cb_curve, "wool-lt-cb-curve-uid");
-    WOOL_ENT(ed->bl_en, "wool-bl-en-uid");
-    WOOL_ENT(ed->bl_rad_curve, "wool-bl-rad-curve-uid");
-    WOOL_ENT(ed->bl_rise_curve, "wool-bl-rise-curve-uid");
-    WOOL_ENT(ed->bl_noise, "wool-bl-noise-uid");
-    WOOL_ENT(ed->bl_seed, "wool-bl-seed-uid");
-    WOOL_ENT(ed->bl_stretch, "wool-bl-stretch-uid");
-    WOOL_ENT(ed->bl_r, "wool-bl-r-uid");
-    WOOL_ENT(ed->bl_g, "wool-bl-g-uid");
-    WOOL_ENT(ed->bl_b, "wool-bl-b-uid");
-    WOOL_ENT(ed->bl_life, "wool-bl-life-uid");
-    WOOL_ENT(ed->sp_en, "wool-sp-en-uid");
-    WOOL_ENT(ed->sp_count, "wool-sp-count-uid");
-    WOOL_ENT(ed->sp_life, "wool-sp-life-uid");
-    WOOL_ENT(ed->sp_spd_curve, "wool-sp-spd-curve-uid");
-    WOOL_ENT(ed->sp_grav, "wool-sp-grav-uid");
-    WOOL_ENT(ed->sp_size, "wool-sp-size-uid");
-    WOOL_ENT(ed->sp_seed, "wool-sp-seed-uid");
-    WOOL_ENT(ed->sp_r, "wool-sp-r-uid");
-    WOOL_ENT(ed->sp_g, "wool-sp-g-uid");
-    WOOL_ENT(ed->sp_b, "wool-sp-b-uid");
     WOOL_ENT(ed->sm_en, "wool-sm-en-uid");
     WOOL_ENT(ed->sm_life, "wool-sm-life-uid");
     WOOL_ENT(ed->sm_emi_curve, "wool-sm-emi-curve-uid");
@@ -670,7 +618,6 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     WOOL_ENT(ed->sm_r, "wool-sm-r-uid");
     WOOL_ENT(ed->sm_g, "wool-sm-g-uid");
     WOOL_ENT(ed->sm_b, "wool-sm-b-uid");
-    WOOL_ENT(ed->sm_solver, "wool-sm-solver-uid");
     WOOL_ENT(ed->sm_iter, "wool-sm-iter-uid");
     WOOL_ENT(ed->sm_vort, "wool-sm-vort-uid");
     WOOL_ENT(ed->sm_temp, "wool-sm-temp-uid");
@@ -687,17 +634,14 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     /* wire the envelope widgets to the effect's curves + value ranges; the
      * field plugin owns the points and the drag, the host writes back through
      * wool_env_changed and pushes curve -> widget via wool_env_push_all */
-    const WoolEnvBind binds[8] = {
+    const WoolEnvBind binds[5] = {
         { ed->lt_int_curve,  &ed->fx.light.intensity, 0.0f, 16.0f },
         { ed->lt_cr_curve,   &ed->fx.light.cr,        0.0f,  2.0f },
         { ed->lt_cg_curve,   &ed->fx.light.cg,        0.0f,  2.0f },
         { ed->lt_cb_curve,   &ed->fx.light.cb,        0.0f,  2.0f },
-        { ed->bl_rad_curve,  &ed->fx.blast.radius,    0.0f, 12.0f },
-        { ed->bl_rise_curve, &ed->fx.blast.rise,     -5.0f, 40.0f },
-        { ed->sp_spd_curve,  &ed->fx.sparks.speed,     0.0f, 24.0f },
         { ed->sm_emi_curve,  &ed->fx.smoke.emission,  0.0f,  2.0f },
     };
-    for (size_t i = 0; i < 8; ++i) {
+    for (size_t i = 0; i < 5; ++i) {
         ed->env[i] = binds[i];
         if (!ed->env[i].e) continue;
         field_env_set_changed(ed->env[i].e, wool_env_changed, &ed->env[i]);
@@ -705,10 +649,10 @@ static inline void wool_build_ui(Wool* restrict ed, uint32_t w, uint32_t h) {
     wool_env_push_all(ed);
 
     if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node || !ed->scene_node ||
-        !ed->light_node || !ed->blast_node || !ed->sparks_node || !ed->smoke_node ||
+        !ed->light_node || !ed->smoke_node ||
         !ed->placeholder_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
         !ed->sc_seed || !ed->sc_regen || !ed->sc_trig || !ed->sc_save || !ed->sc_load ||
-        !ed->lt_en || !ed->lt_int_curve || !ed->bl_rad_curve || !ed->sp_spd_curve || !ed->sm_emi_curve)
+        !ed->lt_en || !ed->lt_int_curve || !ed->sm_emi_curve)
         WOOL_ERR("[wool] init.scm did not publish the expected handles\n");
 
     /* slider defaults folded + viewport centring */
@@ -795,8 +739,6 @@ static inline void wool_noise_load(Wool* restrict ed) {
 static inline float wool_fx_maxlife(const Wool* restrict ed) {
     float maxlife = 0.0f;
     if (ed->fx.light.enabled)  maxlife = fmaxf(maxlife, ed->fx.light.lifetime);
-    if (ed->fx.blast.enabled)  maxlife = fmaxf(maxlife, ed->fx.blast.lifetime);
-    if (ed->fx.sparks.enabled) maxlife = fmaxf(maxlife, ed->fx.sparks.lifetime);
     if (ed->fx.smoke.enabled)  maxlife = fmaxf(maxlife, ed->fx.smoke.lifetime);
     return maxlife;
 }
@@ -814,14 +756,6 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
     ed->play.ox = x; ed->play.oy = y; ed->play.oz = z;
     ed->play.has_origin = true;
     ed->sim_acc = 0.0f;
-    /* sparks spawn buffer (seeded from the blast noise seed) */
-    const uint32_t n = ed->fx.sparks.count;
-    if (ed->spark_cap < n) {
-        free(ed->sparks);
-        ed->sparks = (WSpark*)malloc((size_t)(n ? n : 1) * sizeof(WSpark));
-        ed->spark_cap = n;
-    }
-    if (n) effect_sparks_spawn(&ed->fx, &ed->play, ed->sparks);
     /* (re)init the smoke tile if the grid resolution changed or it never ran */
     const uint32_t gn = ed->fx.smoke.grid < 32 ? 32 : (ed->fx.smoke.grid > 96 ? 96 : ed->fx.smoke.grid);
     /* tile half-extent: base 16 (was 8 — the effect read as a tiny dot on the
@@ -844,51 +778,37 @@ static inline void wool_trigger(Wool* restrict ed, float x, float y, float z) {
         }
         ed->smoke.cell = gn > 0 ? (bmax[0] - bmin[0]) / (float)gn : 1.0f;
     }
-    /* reset the tile per solver: v2 NS -> ambient temp + zeroed MAC faces +
-     * pressure; curl -> zeroed density/vel (v1). Then rebuild the solid mask
-     * from the world SDF when terrain coupling is on (one n^3-sample pass). */
+    /* reset the tile: ambient temp + zeroed MAC faces + pressure (NS is the
+     * only solver). Then rebuild the solid mask from the world SDF when
+     * terrain coupling is on (one n^3-sample pass). */
     {
         NsParams p0;
         const float org[3] = { x, y, z };
         ns_make_params(&p0, &ed->smoke, &ed->fx.smoke, org, 0.0f, 1.0f / 30.0f, 0.0f);
-        if (ed->fx.smoke.solver == WOOL_SOLVER_NS) {
-            ns_reset(&ed->smoke, &p0);
-            if (ed->fx.smoke.obstacles) {
-                ns_build_solids(&ed->smoke, &ed->world);
-                ed->smoke_solids_rev = ed->scene_rev;
-                ed->smoke.solids_rev = ed->scene_rev;
-            } else {
-                /* obstacles off: clear the mask but keep closed tile walls */
-                const uint32_t nn = ed->smoke.n;
-                memset(ed->smoke.solid, 0, (size_t)nn * nn * nn);
-                ns_build_solids(&ed->smoke, nullptr);
-                ed->smoke_solids_rev = ed->scene_rev;
-                ed->smoke.solids_rev = ed->scene_rev;
-            }
+        ns_reset(&ed->smoke, &p0);
+        if (ed->fx.smoke.obstacles) {
+            ns_build_solids(&ed->smoke, &ed->world);
+            ed->smoke_solids_rev = ed->scene_rev;
+            ed->smoke.solids_rev = ed->scene_rev;
         } else {
-            const size_t n3 = (size_t)ed->smoke.n * ed->smoke.n * ed->smoke.n;
-            memset(ed->smoke.density, 0, n3 * sizeof(float));
-            memset(ed->smoke.vel, 0, n3 * 3 * sizeof(float));
-            /* temp back to the ambient gradient so a stale hot tint from a
-             * previous NS effect cannot colour the v1 (curl) render */
-            for (uint32_t k = 0; k < ed->smoke.n; ++k) {
-                const float t = ns_tamb(&p0, k);
-                for (uint32_t j = 0; j < ed->smoke.n; ++j)
-                    for (uint32_t i = 0; i < ed->smoke.n; ++i)
-                        ed->smoke.temp[smoke_idx(&ed->smoke, i, j, k)] = t;
-            }
+            /* obstacles off: clear the mask but keep closed tile walls */
+            const uint32_t nn = ed->smoke.n;
+            memset(ed->smoke.solid, 0, (size_t)nn * nn * nn);
+            ns_build_solids(&ed->smoke, nullptr);
+            ed->smoke_solids_rev = ed->scene_rev;
+            ed->smoke.solids_rev = ed->scene_rev;
         }
 #if defined(WOOL_RENDERER_VULKAN)
         /* mirror the tile reset on the GPU sim (no-op until the sim buffers
          * are allocated; preview_gpu_sim_step queues a reset on alloc too) */
-        if (ed->use_gpu && ed->fx.smoke.solver == WOOL_SOLVER_NS)
+        if (ed->use_gpu)
             preview_gpu_sim_reset(&ed->gpu, &ed->smoke, &p0);
 #endif
     }
     if (ed->viewport) wool_viewport_set_origin(ed->viewport, true, x, y, z);
     ++wool_viewport_fx_gen;
-    WOOL_LOG("[wool] TRIGGER at (%.2f %.2f %.2f) solver=%s mode=%d\n", x, y, z,
-             ed->fx.smoke.solver == WOOL_SOLVER_NS ? "ns" : "curl", ed->fx.smoke.mode);
+    WOOL_LOG("[wool] TRIGGER at (%.2f %.2f %.2f) mode=%d\n", x, y, z,
+             ed->fx.smoke.mode);
 }
 
 /** @brief Dissipation multiplier applied once emission has ended — the smoke
@@ -901,15 +821,13 @@ constexpr double WOOL_SMOKE_FADE_MASS = 1.0;
  *         requires a fixed step, and the budget is stated per 30 Hz step. */
 constexpr float WOOL_SIM_DT = 1.0f / 30.0f;
 
-/** @brief One FIXED smoke-sim step (30 Hz) for the active solver: emission
- *         (mode-aware for ns) + step. Rebuilds the solid mask first when the
- *         scene changed (terrain toggle / regen / prop). On the GPU path the
- *         step is dispatched to compute (nsgpu); otherwise it runs on the CPU
- *         tile. */
+/** @brief One FIXED NS smoke-sim step (30 Hz): emission (mode-aware) + step.
+ *         Rebuilds the solid mask first when the scene changed (terrain toggle
+ *         / regen / prop). On the GPU path the step is dispatched to compute
+ *         (nsgpu); otherwise it runs on the CPU tile. */
 static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
     if (!ed->smoke_inited || !ed->fx.smoke.enabled) return;
-    if (ed->fx.smoke.solver == WOOL_SOLVER_NS && ed->fx.smoke.obstacles &&
-        ed->smoke_solids_rev != ed->scene_rev) {
+    if (ed->fx.smoke.obstacles && ed->smoke_solids_rev != ed->scene_rev) {
         ns_build_solids(&ed->smoke, &ed->world);   /* one n^3 SDF-sample pass */
         ed->smoke_solids_rev = ed->scene_rev;
         ed->smoke.solids_rev = ed->scene_rev;
@@ -918,20 +836,19 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
     }
     const bool emitting = ed->play.active && ed->play.t <= ed->fx.smoke.lifetime;
     const float rate = emitting ? effect_smoke_emission_at(&ed->fx, &ed->play) : 0.0f;
-    const float br = effect_blast_radius_at(&ed->fx, &ed->play);
     const float org[3] = { ed->play.ox, ed->play.oy, ed->play.oz + 0.5f };
     float diss = ed->fx.smoke.dissipation;
     if (!emitting) diss *= WOOL_SMOKE_FADE_BOOST;   /* fade-out after the lifetime */
-    if (ed->fx.smoke.solver == WOOL_SOLVER_NS) {
+    {
         NsParams p;
         const float phase = ed->fx.smoke.lifetime > 1e-6f
                             ? ed->play.t / ed->fx.smoke.lifetime : 1.0f;
         ns_make_params(&p, &ed->smoke, &ed->fx.smoke, org, rate, dt, phase);
-        /* emission coupled to the blast radius so the smoke ball is a visible
-         * fraction of the stage (was 1 + br/2, emit_speed 6); SIZE scales the
-         * injection sphere with the tile (which wool_trigger already grew) */
+        /* fixed base injection radius (the blast layer is gone) so the smoke
+         * ball is a visible fraction of the stage; SIZE scales the injection
+         * sphere with the tile (which wool_trigger already grew) */
         const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
-        p.emit_radius = (3.0f + br) * sc;
+        p.emit_radius = 5.0f * sc;
         p.emit_speed = 8.0f;
         p.dissipation = diss;
 #if defined(WOOL_RENDERER_VULKAN)
@@ -948,18 +865,6 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
         { WOOL_ZONE("smoke_step_ns");
         ns_step(&ed->smoke, &p, &ed->noise);
         WOOL_ZONE_END(); }
-    } else {
-        /* (solver curl): the v1 fake — kept as loom's far-field LOD impostor */
-        ed->sim_on_gpu = false;   /* the CPU tile is the live state */
-        const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
-        const float er = (1.0f + br * 0.5f) * sc;
-        if (rate > 0.0f)
-            smoke_inject(&ed->smoke, org, er, rate * sc * sc * sc, dt, 6.0f);
-        FxSmoke fxs = ed->fx.smoke;
-        fxs.dissipation = diss;
-        { WOOL_ZONE("smoke_step_curl");
-        smoke_step(&ed->smoke, &fxs, dt, &ed->noise);
-        WOOL_ZONE_END(); }
     }
     ed->smoke_alive = smoke_mass(&ed->smoke) > WOOL_SMOKE_FADE_MASS;
 }
@@ -967,11 +872,9 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
 /** @brief Current smoke mass — CPU tile, or the GPU sim's readback when the
  *         sim runs on compute (the CPU tile is not stepped on that path). */
 /** @brief Current smoke mass. The GPU readback is used ONLY when the NS sim
- *         actually runs on the GPU this session — on the GPU path with
- *         (solver curl) the CPU tile is the one being stepped, and
- *         preview_gpu_sim_mass() would return 0 there, which made
- *         smoke_alive flap on every non-stepped frame (the smoke pass was
- *         skipped at 30 Hz -> visible blinking). */
+ *         actually runs on the GPU this session — otherwise the CPU tile is
+ *         the one being stepped (a live GPU stats read on a non-stepped frame
+ *         would return 0 and flap smoke_alive -> visible blinking). */
 static inline double wool_smoke_mass(const Wool* restrict ed) {
 #if defined(WOOL_RENDERER_VULKAN)
     if (ed->use_gpu && ed->sim_on_gpu) return ed->gpu_mass;   /* cached, post-fence */
@@ -980,7 +883,7 @@ static inline double wool_smoke_mass(const Wool* restrict ed) {
 }
 
 /** @brief Advance the effect by dt and refresh the derived per-frame state
- *         (point light slot 1, blast mesh, smoke tile).
+ *         (point light slot 1, smoke tile).
  *  @details Smoke outlives the trigger: after the emission lifetime the tile
  *           keeps stepping with WOOL_SMOKE_FADE_BOOST dissipation until its
  *           mass drops below WOOL_SMOKE_FADE_MASS, and smoke_alive keeps the
@@ -1030,16 +933,6 @@ static inline void wool_effect_step(Wool* restrict ed, float dt) {
     } else {
         ed->point_count = 1;
     }
-    const float br = effect_blast_radius_at(&ed->fx, &ed->play);
-    if (br > 0.0f) {
-        WOOL_ZONE("blast_build");
-        const float rise = effect_blast_rise_at(&ed->fx, &ed->play);
-        blast_build(&ed->blast_mesh,
-                    (const float[3]){ ed->play.ox, ed->play.oy, ed->play.oz + rise },
-                    br, ed->fx.blast.stretch, ed->fx.blast.noise_amp,
-                    ed->fx.blast.noise_seed, &ed->noise);
-        WOOL_ZONE_END();
-    }
     if (ed->play.t > maxlife + 0.05f) {
         ed->play.active = false;
         ed->point_count = 1;
@@ -1066,17 +959,12 @@ static inline void wool_sw_overlay(Frame* restrict layer, const ltrb32u* restric
     wool_cam_from_trig(&cam, vt, layer->width, layer->height);
     if (!ed->zbuf)
         ed->zbuf = (float*)malloc((size_t)layer->width * layer->height * sizeof(float));
-    const WMesh* meshes[2];
+    const WMesh* meshes[1];
     uint32_t nm = 0;
     meshes[nm++] = &ed->world_mesh;
-    const float br = effect_blast_radius_at(&ed->fx, &ed->play);
-    if (br > 0.0f && !ed->blast_mesh.empty) meshes[nm++] = &ed->blast_mesh;
     { WOOL_ZONE("sw_raster");
     wool_sw_raster(&cam, &ed->light, ed->points, ed->point_count, ed->mats,
                    meshes, nm, layer, bounds, ed->zbuf);
-    WOOL_ZONE_END(); }
-    { WOOL_ZONE("sw_sparks");
-    wool_sw_sparks(&cam, &ed->fx, &ed->play, ed->sparks, layer, bounds, ed->zbuf);
     WOOL_ZONE_END(); }
     if (ed->smoke_inited && ed->fx.smoke.enabled && ed->smoke_alive && ed->smoke_alpha > 0.0f) {
         { WOOL_ZONE("sw_smoke_raymarch");
@@ -1108,15 +996,13 @@ static inline bool wool_pick_at(Wool* restrict ed, int sx, int sy, WoolHit* rest
     wool_cam_from_trig(&cam, &vt, ed->field->width, ed->field->height);
     WoolRay ray;
     wool_cam_ray(&cam, (float)sx, (float)sy, &ray);
-    const WMesh* meshes[2] = { &ed->world_mesh, &ed->blast_mesh };
-    WoolAabb aabbs[2] = { ed->world_aabb, {0} };
-    wool_mesh_aabb(&ed->blast_mesh, &aabbs[1]);
-    const uint32_t nm = (effect_blast_radius_at(&ed->fx, &ed->play) > 0.0f && !ed->blast_mesh.empty) ? 2 : 1;
-    return wool_pick(&ray, meshes, nm, aabbs, out);
+    const WMesh* meshes[1] = { &ed->world_mesh };
+    WoolAabb aabbs[1] = { ed->world_aabb };
+    return wool_pick(&ray, meshes, 1, aabbs, out);
 }
 
 /** @brief Timeline scrub: jump the effect to time t. The analytic layers
- *         (light/blast/sparks) evaluate at any t directly; the smoke tile is
+ *         (light) evaluate at any t directly; the smoke tile is
  *         forward-only, so seeking = reset + fast-forward at the FIXED 30 Hz
  *         step (same cadence as the live loop, so the NS state matches).
  *         Keeps the paused state — scrubbing never starts playback by itself. */
@@ -1217,23 +1103,6 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->lt_oy, ed->fx.light.oy);
     WOOL_SET(ed->lt_oz, ed->fx.light.oz);
     WOOL_SET(ed->lt_life, ed->fx.light.lifetime);
-    WOOL_SET(ed->bl_en, ed->fx.blast.enabled ? 1.0f : 0.0f);
-    WOOL_SET(ed->bl_noise, ed->fx.blast.noise_amp);
-    WOOL_SET(ed->bl_seed, (float)ed->fx.blast.noise_seed);
-    WOOL_SET(ed->bl_stretch, ed->fx.blast.stretch);
-    WOOL_SET(ed->bl_life, ed->fx.blast.lifetime);
-    WOOL_SET(ed->bl_r, ed->fx.blast.r);
-    WOOL_SET(ed->bl_g, ed->fx.blast.g);
-    WOOL_SET(ed->bl_b, ed->fx.blast.b);
-    WOOL_SET(ed->sp_en, ed->fx.sparks.enabled ? 1.0f : 0.0f);
-    WOOL_SET(ed->sp_count, (float)ed->fx.sparks.count);
-    WOOL_SET(ed->sp_life, ed->fx.sparks.lifetime);
-    WOOL_SET(ed->sp_grav, ed->fx.sparks.gravity);
-    WOOL_SET(ed->sp_size, ed->fx.sparks.size);
-    WOOL_SET(ed->sp_seed, (float)ed->fx.sparks.seed);
-    WOOL_SET(ed->sp_r, ed->fx.sparks.r);
-    WOOL_SET(ed->sp_g, ed->fx.sparks.g);
-    WOOL_SET(ed->sp_b, ed->fx.sparks.b);
     WOOL_SET(ed->sm_en, ed->fx.smoke.enabled ? 1.0f : 0.0f);
     WOOL_SET(ed->sm_life, ed->fx.smoke.lifetime);
     WOOL_SET(ed->sm_buoy, ed->fx.smoke.buoyancy);
@@ -1246,7 +1115,6 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     WOOL_SET(ed->sm_r, ed->fx.smoke.r);
     WOOL_SET(ed->sm_g, ed->fx.smoke.g);
     WOOL_SET(ed->sm_b, ed->fx.smoke.b);
-    WOOL_SET(ed->sm_solver, (float)ed->fx.smoke.solver);
     WOOL_SET(ed->sm_iter, (float)ed->fx.smoke.iterations);
     WOOL_SET(ed->sm_vort, ed->fx.smoke.vorticity);
     WOOL_SET(ed->sm_temp, ed->fx.smoke.temperature);
@@ -1273,10 +1141,8 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
 static inline void wool_poll_sidebar(Wool* restrict ed) {
     if (ed->sb[0] && ed->scene_node) field_set_node_visible(ed->field, ed->scene_node, ed->sb[0]->value[CP_COARSE] > 0.5f);
     if (ed->sb[1] && ed->light_node) field_set_node_visible(ed->field, ed->light_node, ed->sb[1]->value[CP_COARSE] > 0.5f);
-    if (ed->sb[2] && ed->blast_node) field_set_node_visible(ed->field, ed->blast_node, ed->sb[2]->value[CP_COARSE] > 0.5f);
-    if (ed->sb[3] && ed->sparks_node) field_set_node_visible(ed->field, ed->sparks_node, ed->sb[3]->value[CP_COARSE] > 0.5f);
-    if (ed->sb[4] && ed->smoke_node) field_set_node_visible(ed->field, ed->smoke_node, ed->sb[4]->value[CP_COARSE] > 0.5f);
-    if (ed->sb[5] && ed->stats_node) field_set_node_visible(ed->field, ed->stats_node, ed->sb[5]->value[CP_COARSE] > 0.5f);
+    if (ed->sb[2] && ed->smoke_node) field_set_node_visible(ed->field, ed->smoke_node, ed->sb[2]->value[CP_COARSE] > 0.5f);
+    if (ed->sb[3] && ed->stats_node) field_set_node_visible(ed->field, ed->stats_node, ed->sb[3]->value[CP_COARSE] > 0.5f);
 }
 
 /** @brief Copy the rack controls into the Effect (sliders -> fx params). */
@@ -1362,23 +1228,6 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->lt_oy) fx->light.oy = wool_slider_val(ed->lt_oy);
     if (ed->lt_oz) fx->light.oz = wool_slider_val(ed->lt_oz);
     if (ed->lt_life) fx->light.lifetime = fmaxf(0.05f, wool_slider_val(ed->lt_life));
-    if (ed->bl_en) fx->blast.enabled = ed->bl_en->value[CP_COARSE] > 0.5f;
-    if (ed->bl_noise) fx->blast.noise_amp = wool_slider_val(ed->bl_noise);
-    if (ed->bl_seed) fx->blast.noise_seed = (uint32_t)wool_slider_val(ed->bl_seed);
-    if (ed->bl_stretch) fx->blast.stretch = wool_slider_val(ed->bl_stretch);
-    if (ed->bl_life) fx->blast.lifetime = fmaxf(0.05f, wool_slider_val(ed->bl_life));
-    if (ed->bl_r) fx->blast.r = wool_slider_val(ed->bl_r);
-    if (ed->bl_g) fx->blast.g = wool_slider_val(ed->bl_g);
-    if (ed->bl_b) fx->blast.b = wool_slider_val(ed->bl_b);
-    if (ed->sp_en) fx->sparks.enabled = ed->sp_en->value[CP_COARSE] > 0.5f;
-    if (ed->sp_count) fx->sparks.count = (uint32_t)wool_slider_val(ed->sp_count);
-    if (ed->sp_life) fx->sparks.lifetime = fmaxf(0.05f, wool_slider_val(ed->sp_life));
-    if (ed->sp_grav) fx->sparks.gravity = wool_slider_val(ed->sp_grav);
-    if (ed->sp_size) fx->sparks.size = wool_slider_val(ed->sp_size);
-    if (ed->sp_seed) fx->sparks.seed = (uint32_t)wool_slider_val(ed->sp_seed);
-    if (ed->sp_r) fx->sparks.r = wool_slider_val(ed->sp_r);
-    if (ed->sp_g) fx->sparks.g = wool_slider_val(ed->sp_g);
-    if (ed->sp_b) fx->sparks.b = wool_slider_val(ed->sp_b);
     if (ed->sm_en) fx->smoke.enabled = ed->sm_en->value[CP_COARSE] > 0.5f;
     if (ed->sm_life) fx->smoke.lifetime = fmaxf(0.05f, wool_slider_val(ed->sm_life));
     if (ed->sm_buoy) fx->smoke.buoyancy = wool_slider_val(ed->sm_buoy);
@@ -1391,10 +1240,6 @@ static inline void wool_poll_rack(Wool* restrict ed) {
     if (ed->sm_r) fx->smoke.r = wool_slider_val(ed->sm_r);
     if (ed->sm_g) fx->smoke.g = wool_slider_val(ed->sm_g);
     if (ed->sm_b) fx->smoke.b = wool_slider_val(ed->sm_b);
-    if (ed->sm_solver) {
-        const int sv = (int)wool_slider_val(ed->sm_solver);
-        fx->smoke.solver = sv > 0 ? WOOL_SOLVER_NS : WOOL_SOLVER_CURL;
-    }
     if (ed->sm_iter) fx->smoke.iterations = (uint32_t)wool_slider_val(ed->sm_iter);
     if (ed->sm_vort) fx->smoke.vorticity = wool_slider_val(ed->sm_vort);
     if (ed->sm_temp) fx->smoke.temperature = wool_slider_val(ed->sm_temp);

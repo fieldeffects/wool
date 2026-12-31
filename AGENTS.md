@@ -93,8 +93,8 @@ Rules of the carve-out (binding):
 
 ### What wool deliberately does NOT build (stage 1)
 
-- No node-graph UI — the effect is a **rack** of four layers (light, blast,
-  sparks, smoke), each driven by curves + sliders.
+- No node-graph UI — the effect is a **rack** of two layers (light,
+  smoke), each driven by curves + sliders.
 - No undo/redo beyond revert-to-saved (LOAD restores the last saved table).
 - No per-pixel dynamic node evaluation — curves are evaluated per frame in C
   at layer granularity, not per pixel in Scheme.
@@ -117,23 +117,13 @@ exports it.
 
 ### Effect model (stage 1: a rack)
 
-An effect is a time-parameterized composition of four layers, each driven
+An effect is a time-parameterized composition of two layers, each driven
 by curves and sliders (src/effect.h):
 
 - **Light** — one transient point light (colour, intensity curve over
   lifetime, radius/attenuation, position offset). Drives the preview's
   point-light path (loom's unshadowed, distance-attenuated Lambert; `radius`
   scales the attenuation so `r=1` is exactly loom's formula).
-- **Blast core** — a small dynamic mesh (analytic sphere deformed by the
-  noise volume) scaled along a radius curve, rendered through the regular
-  mesh path with an **emissive material** (material id 7, the `emis` term in
-  the material uniform — wool's answer to loom's open "emissive
-  representation" decision).
-- **Sparks** — GPU-analytic particles: spawn state seeded from the blast
-  noise seed; `p += v·t`, `v.z −= g·t²` computed **in the shader** from spawn
-  state (zero per-frame CPU update on the GPU path; the CPU path evaluates
-  the identical formula for the headless capture). Emissive billboards with a
-  soft round falloff — no textures.
 - **Smoke** — the volumetric layer (the carve-out above).
 
 Each curve is the curve editor widget (drag control points, cubic
@@ -144,15 +134,15 @@ named key in the exported s7 table.
 
 Each authored effect saves as **one s7 file** (`<exe>/effects/<name>.scm`):
 an association list with `(version 1)` first, then named blocks per layer —
-`(light …) (blast …) (sparks …) (smoke …)` — curves stored as control-point
+`(light …) (smoke …)` — curves stored as control-point
 arrays `((t v) …)`. Human-editable, hot-reloadable (`WOOL_LOAD=<path>`).
 Volumetric data (the smoke noise volume) exports as a **`.plane` stack**
 (`assets/noise3d/z%04u.plane`, 8-bit slices, flags = z; interpretation in
 flags + filename body per the PLANE convention).
 
 Loom's loader (a small, separate PR to loom) reads the s7 table and evaluates
-the curves in C: light slot values over lifetime, blast mesh transform, spark
-spawn state, smoke tile spawning. **Per-frame evaluation in C, parameters in
+the curves in C: light slot values over lifetime, smoke
+tile spawning. **Per-frame evaluation in C, parameters in
 s7 — the standard loom split.** The moment loom's loader exists, a saved
 wool effect must play in loom with visually identical timing and palette.
 
@@ -166,19 +156,19 @@ src/geom.h         camera rows (loom-identical iso projection), lights, material
 src/wmesh.h        WVertex (64 B, loom's SNVertex layout) + WMesh
 src/wfield.h       dense SDF tile: noise, terrain, brushes, exact EDT SDF,
                    snets extraction (one mesh), .plane stack IO, .manifold prop IO
-src/effect.h       curves + the 4 layers + play state + s7 export/import (version 1)
+src/effect.h       curves + the 2 layers + play state + s7 export/import (version 1)
 src/smoke.h        noise volume (.plane stack) + v2 MAC-grid NS solver (CPU) +
                    density tile + CPU raymarch; FP_CONTRACT OFF (GPU parity contract)
 src/nsgpu.h        v2 NS solver on GPU compute (headless device or renderer's),
                    deferred step recording into the frame cmd buffer
 src/viewport.h     ST_VIEWPORT plugin: bg/grid/markers + sw overlay hook
 src/curveview.h    ST_CURVE plugin: the curve editor widget
-src/preview_sw.h  software raster + blast builder + spark billboards (headless/fallback)
+src/preview_sw.h  software raster + smoke overlay (headless/fallback)
 src/preview_gpu.h  Vulkan preview (loom's mesh pipeline pattern + effects passes)
 src/wool.h         app state, s7 UI build, scene build, rack polling, events
 src/wool_app.h     wool_run (SDL3 loop) + wool_headless (checks + PPMs + WOOL_SIM_GPU parity)
 src/*.scm          UI declared in s7: common/palette/tuning + one module per panel + init
-shaders/           layer/line (field backend) + mesh/shadow/overlay + spark/smoke (effects)
+shaders/           layer/line (field backend) + mesh/shadow/overlay + smoke (effects)
                    + ns.comp (v2 solver, one pass per push constant, precise/NoContraction)
 tests/test_wool.c  wool-tests: effect round-trip, curve determinism, smoke
                    advection sanity, .plane noise load, field stack, prop IO,
@@ -196,8 +186,7 @@ utility/make_prop.c  authors assets/prop/crystal.manifold (self-validating)
 - `--headless` (and `WOOL_MESH_SW=1`) renders through the software path
   (`src/preview_sw.h`): same camera rows, same light/palette parameters —
   plain Lambert, no shadow map (loom's documented software-path difference).
-- Effects overlay: sparks as alpha-blended instanced billboards drawn in the
-  mesh pass after the opaque geometry; smoke as a fullscreen effects pass
+- Effects overlay: smoke as a fullscreen effects pass
   raymarching the density 3D texture with analytic lighting and soft depth
   fade (the sanctioned carve-out; separate pipeline, never the world path).
 
@@ -206,7 +195,7 @@ utility/make_prop.c  authors assets/prop/crystal.manifold (self-validating)
 - `wool-tests` — the data-level suite (see tests/test_wool.c).
 - `wool --headless` — builds the UI through the s7 layout, generates the
   fixed-seed scene, triggers the effect at the viewport centre, renders with
-  the software path and writes `wool_headless.ppm` (blast peak) +
+  the software path and writes `wool_headless.ppm` (emission peak) +
   `wool_headless_smoke.ppm` (late smoke) — effect looks are diffable.
 - Debug hooks: `WOOL_WIN=WxH`, `WOOL_LOG=<path>`, `WOOL_PROFILE=1`,
   `WOOL_TEST_QUIT_AT=<frame>`, `WOOL_DUMP_FRAME=<path>`, `WOOL_MESH_SW=1`,
@@ -247,8 +236,6 @@ run `make_prop` once to author `assets/prop/crystal.manifold`.
   reachable (driver OpFDiv/OpSqrt ulps — contraction is off on both sides:
   CPU `FP_CONTRACT OFF`, GPU `precise`/NoContraction), so the headless test
   pins the stated tolerance ≤ 1e-4 over 20 steps (measured 4.2e-6).
-- Whether sparks get a light contribution in loom's 4-point-light budget or
-  stay purely emissive in the overlay — currently purely emissive.
 - Emissive material representation in loom's PBR-lite table — wool uses an
   extra `emis` term in the material uniform (id 7 = emissive slot); loom's
   loader PR should adopt the same convention so saved effects match.

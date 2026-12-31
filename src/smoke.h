@@ -157,8 +157,7 @@ static inline float noisevol_sample(const NoiseVol* nv, float x, float y, float 
 }
 
 /* --- the smoke tile -------------------------------------------------------------
- * v1 (solver curl) keeps a cell-centered density + vec3 velocity grid.
- * v2 (solver ns) runs incompressible Navier–Stokes on a STAGGERED MAC GRID:
+ * The NS solver runs incompressible Navier–Stokes on a STAGGERED MAC GRID:
  * velocity lives on cell FACES (u: (n+1)*n*n, v: n*(n+1)*n, w: n*n*(n+1)),
  * density + temperature on cell CENTERS. The MAC layout is what makes solid
  * boundaries exact: a face either crosses a solid or it doesn't — there is
@@ -166,14 +165,13 @@ static inline float noisevol_sample(const NoiseVol* nv, float x, float y, float 
  * no per-step malloc) and the active mask/box gate every pass (perf pass).
  *
  * Memory at n=64: faces 3*(n+1)n^2*4B ≈ 3.2 MB, cell fields (density, temp,
- * pa, pb, div, sd, st) 7*n^3*4B ≈ 7.3 MB, vec3 scratch (vel, frc, uc, uc2)
- * 4*3*n^3*4B ≈ 12.6 MB, masks ≈ 1 MB — ≈ 24 MB total, fine at n=96 too
- * (≈ 60 MB). */
+ * pa, pb, div, sd, st) 7*n^3*4B ≈ 7.3 MB, vec3 scratch (frc, uc, uc2)
+ * 3*3*n^3*4B ≈ 9.4 MB, masks ≈ 1 MB — ≈ 21 MB total, fine at n=96 too
+ * (≈ 71 MB). */
 typedef struct {
     uint32_t n;          ///< grid resolution (n^3 cells)
-    float*   density;    ///< n^3, cell-centered (both solvers; the raymarch reads this)
-    float*   vel;        ///< n^3 * 3 (v1 curl-mode cell velocity)
-    /* --- v2: staggered MAC velocity (world units / s) --- */
+    float*   density;    ///< n^3, cell-centered (the raymarch reads this)
+    /* --- staggered MAC velocity (world units / s) --- */
     float*   u;          ///< (n+1)*n*n  x-faces, idx ((k*n + j)*(n+1) + i)
     float*   v;          ///< n*(n+1)*n  y-faces, idx ((k*(n+1) + j)*n + i)
     float*   w;          ///< n*n*(n+1)  z-faces, idx ((k*n + j)*n + i)
@@ -227,7 +225,6 @@ static inline void smoke_init(SmokeTile* s, uint32_t n,
     const size_t n3 = (size_t)n * n * n;
     const size_t nu = (size_t)(n + 1) * n * n, nv = (size_t)n * (n + 1) * n, nw = (size_t)n * n * (n + 1);
     s->density = (float*)calloc(n3, sizeof(float));
-    s->vel     = (float*)calloc(n3 * 3, sizeof(float));
     s->u       = (float*)calloc(nu, sizeof(float));
     s->v       = (float*)calloc(nv, sizeof(float));
     s->w       = (float*)calloc(nw, sizeof(float));
@@ -255,7 +252,7 @@ static inline void smoke_init(SmokeTile* s, uint32_t n,
 }
 
 static inline void smoke_free(SmokeTile* s) {
-    free(s->density); free(s->vel);
+    free(s->density);
     free(s->u); free(s->v); free(s->w); free(s->temp);
     free(s->pa); free(s->pb);
     free(s->div); free(s->frc); free(s->uc); free(s->uc2); free(s->sd); free(s->st);
@@ -293,164 +290,6 @@ static inline float smoke_sample_density(const SmokeTile* s, const float w[3]) {
     const float c1 = c01 + (c11 - c01) * ay;
     return c0 + (c1 - c0) * az;
     #undef D
-}
-
-/** @brief Inject density in a world-space sphere with an outward velocity
- *         (the emission step; rate from the emission curve). */
-static inline void smoke_inject(SmokeTile* restrict s, const float origin[3],
-                          float radius, float rate, float dt, float speed) {
-    const uint32_t n = s->n;
-    /* iterate the tile cells within the sphere's world bbox */
-    float lo[3], hi[3];
-    for (int a = 0; a < 3; ++a) {
-        lo[a] = origin[a] - radius;
-        hi[a] = origin[a] + radius;
-    }
-    float llo[3], lhi[3];
-    smoke_world_to_local(s, lo, llo);
-    smoke_world_to_local(s, hi, lhi);
-    const int x0 = (int)(llo[0] * (n - 1)), x1 = (int)ceilf(lhi[0] * (n - 1));
-    const int y0 = (int)(llo[1] * (n - 1)), y1 = (int)ceilf(lhi[1] * (n - 1));
-    const int z0 = (int)(llo[2] * (n - 1)), z1 = (int)ceilf(lhi[2] * (n - 1));
-    for (int z = z0 < 0 ? 0 : z0; z <= z1 && z < (int)n; ++z)
-        for (int y = y0 < 0 ? 0 : y0; y <= y1 && y < (int)n; ++y)
-            for (int x = x0 < 0 ? 0 : x0; x <= x1 && x < (int)n; ++x) {
-                /* world position of this cell */
-                float w[3];
-                for (int a = 0; a < 3; ++a) {
-                    const float t = ((float)((a == 0 ? x : a == 1 ? y : z)) + 0.5f) / (float)n;
-                    w[a] = s->bmin[a] + t * (s->bmax[a] - s->bmin[a]);
-                }
-                const float dx = w[0] - origin[0], dy = w[1] - origin[1], dz = w[2] - origin[2];
-                const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (d > radius) continue;
-                const uint32_t i = smoke_idx(s, (uint32_t)x, (uint32_t)y, (uint32_t)z);
-                const float fall = 1.0f - d / (radius > 1e-6f ? radius : 1e-6f);
-                s->density[i] += rate * fall * dt * 8.0f;
-                ++s->rev;
-                /* outward initial velocity */
-                const float inv = d > 1e-6f ? speed / d : 0.0f;
-                s->vel[i * 3 + 0] += dx * inv;
-                s->vel[i * 3 + 1] += dy * inv;
-                s->vel[i * 3 + 2] += dz * inv;
-            }
-}
-
-/* Fold a sample coordinate (in cell-index units, valid range [0, n-1]) back into
- * the domain by mirror reflection — a CLOSED boundary: nothing leaves, and no
- * systematic pile-up on the border cells (unlike clamping, which duplicates
- * border mass and creates smoke). Triangle wave with period 2*(n-1). */
-static inline float smoke_fold_idx(float g, float n1) {
-    const float p = 2.0f * n1;
-    g = fmodf(g, p);
-    if (g < 0.0f) g += p;
-    if (g > n1) g = p - g;
-    if (g < 0.0f) g = 0.0f;
-    if (g > n1) g = n1;
-    return g;
-}
-
-/** @brief One simulation step: buoyancy + curl forces, semi-Lagrangian
- *         advection (clamped = closed boundaries), dissipation.
- *         Border-layer velocity is zeroed -> zero net flux across the tile
- *         boundary (pinned by wool-tests). */
-static inline void smoke_step(SmokeTile* restrict s, const FxSmoke* fx, float dt,
-                       const NoiseVol* nv) {
-    const uint32_t n = s->n;
-    const size_t n3 = (size_t)n * n * n;
-    /* perf pass: persistent scratch (s->sd, s->uc), no per-step malloc */
-    float* nd = s->sd;
-    float* nv3 = s->uc;
-    const float cell = (s->bmax[0] - s->bmin[0]) / (float)n;   /* world units per cell */
-    const float inv_cell = cell > 1e-9f ? 1.0f / cell : 1.0f;
-    /* world position of cell (x,y,z) */
-    #define WPOS(x, y, z, w) do { \
-        (w)[0] = s->bmin[0] + ((float)(x) + 0.5f) * cell; \
-        (w)[1] = s->bmin[1] + ((float)(y) + 0.5f) * cell; \
-        (w)[2] = s->bmin[2] + ((float)(z) + 0.5f) * cell; \
-    } while (0)
-    for (uint32_t z = 0; z < n; ++z)
-        for (uint32_t y = 0; y < n; ++y)
-            for (uint32_t x = 0; x < n; ++x) {
-                const uint32_t i = smoke_idx(s, x, y, z);
-                float* v = &s->vel[i * 3];
-                const float dens = s->density[i];
-                /* forces: buoyancy up (+z), plus curl from the noise volume */
-                v[2] += fx->buoyancy * dens * dt;
-                if (nv) {
-                    float w[3];
-                    WPOS(x, y, z, w);
-                    float l[3];
-                    smoke_world_to_local(s, w, l);
-                    const float e = 1.0f / (float)n;
-                    const float gx = noisevol_sample(nv, l[0] + e, l[1], l[2])
-                                   - noisevol_sample(nv, l[0] - e, l[1], l[2]);
-                    const float gy = noisevol_sample(nv, l[0], l[1] + e, l[2])
-                                   - noisevol_sample(nv, l[0], l[1] - e, l[2]);
-                    const float gz = noisevol_sample(nv, l[0], l[1], l[2] + e)
-                                   - noisevol_sample(nv, l[0], l[1], l[2] - e);
-                    /* curl ≈ perpendicular-ish stir, scaled to world units */
-                    const float ca = 6.0f * inv_cell * dt;
-                    v[0] += (gy * 0.7f) * ca;
-                    v[1] += (-gx * 0.7f) * ca;
-                    v[2] += (gx * 0.3f - gy * 0.3f) * ca;
-                    (void)gz;
-                }
-                /* Closed boundary is enforced by the mirror fold of the
-                 * backtrace below (smoke_fold_idx) — zero net flux, and no
-                 * velocity discontinuity at the wall (zeroing border cells
-                 * leaves a gap in the backtrace map that eats the pile). */
-            }
-    /* semi-Lagrangian advection: sample at the backtraced position. Work in
-     * CELL-INDEX units (cell (x,y,z) sits at sample coordinate x,y,z exactly),
-     * so zero velocity backtraces to the cell itself and the step is bitwise
-     * identity — the conservation anchor pinned by wool-tests. Out-of-domain
-     * backtraces are mirror-folded (closed boundary, zero net flux). */
-    for (uint32_t z = 0; z < n; ++z)
-        for (uint32_t y = 0; y < n; ++y)
-            for (uint32_t x = 0; x < n; ++x) {
-                const uint32_t i = smoke_idx(s, x, y, z);
-                const float fn = (float)n;
-                const float fx = smoke_fold_idx((float)x - s->vel[i * 3 + 0] * dt * inv_cell, fn - 1.0f);
-                const float fy = smoke_fold_idx((float)y - s->vel[i * 3 + 1] * dt * inv_cell, fn - 1.0f);
-                const float fz = smoke_fold_idx((float)z - s->vel[i * 3 + 2] * dt * inv_cell, fn - 1.0f);
-                const int x0 = (int)fx, y0 = (int)fy, z0 = (int)fz;
-                const int x1 = x0 + 1 < (int)n ? x0 + 1 : x0;
-                const int y1 = y0 + 1 < (int)n ? y0 + 1 : y0;
-                const int z1 = z0 + 1 < (int)n ? z0 + 1 : z0;
-                const float ax = fx - x0, ay = fy - y0, az = fz - z0;
-                /* advect density at the backtraced point (trilinear, clamped) */
-                {
-                    const float c00 = s->density[smoke_idx(s, x0, y0, z0)] + (s->density[smoke_idx(s, x1, y0, z0)] - s->density[smoke_idx(s, x0, y0, z0)]) * ax;
-                    const float c10 = s->density[smoke_idx(s, x0, y1, z0)] + (s->density[smoke_idx(s, x1, y1, z0)] - s->density[smoke_idx(s, x0, y1, z0)]) * ax;
-                    const float c01 = s->density[smoke_idx(s, x0, y0, z1)] + (s->density[smoke_idx(s, x1, y0, z1)] - s->density[smoke_idx(s, x0, y0, z1)]) * ax;
-                    const float c11 = s->density[smoke_idx(s, x0, y1, z1)] + (s->density[smoke_idx(s, x1, y1, z1)] - s->density[smoke_idx(s, x0, y1, z1)]) * ax;
-                    const float c0 = c00 + (c10 - c00) * ay;
-                    const float c1 = c01 + (c11 - c01) * ay;
-                    nd[i] = c0 + (c1 - c0) * az;
-                }
-                /* advect velocity componentwise at the same point */
-                for (int c = 0; c < 3; ++c) {
-                    /* sample vel[...,c] at the same backtraced point */
-                    const float c00 = s->vel[(smoke_idx(s, x0, y0, z0)) * 3 + c] + (s->vel[(smoke_idx(s, x1, y0, z0)) * 3 + c] - s->vel[(smoke_idx(s, x0, y0, z0)) * 3 + c]) * ax;
-                    const float c10 = s->vel[(smoke_idx(s, x0, y1, z0)) * 3 + c] + (s->vel[(smoke_idx(s, x1, y1, z0)) * 3 + c] - s->vel[(smoke_idx(s, x0, y1, z0)) * 3 + c]) * ax;
-                    const float c01 = s->vel[(smoke_idx(s, x0, y0, z1)) * 3 + c] + (s->vel[(smoke_idx(s, x1, y0, z1)) * 3 + c] - s->vel[(smoke_idx(s, x0, y0, z1)) * 3 + c]) * ax;
-                    const float c11 = s->vel[(smoke_idx(s, x0, y1, z1)) * 3 + c] + (s->vel[(smoke_idx(s, x1, y1, z1)) * 3 + c] - s->vel[(smoke_idx(s, x0, y1, z1)) * 3 + c]) * ax;
-                    const float c0 = c00 + (c10 - c00) * ay;
-                    const float c1 = c01 + (c11 - c01) * ay;
-                    nv3[i * 3 + c] = c0 + (c1 - c0) * az;
-                }
-            }
-    /* dissipation + commit */
-    const float keep = fmaxf(0.0f, 1.0f - fx->dissipation * dt);
-    ++s->rev;
-    for (size_t i = 0; i < n3; ++i) {
-        s->density[i] = nd[i] * keep;
-        s->vel[i * 3 + 0] = nv3[i * 3 + 0];
-        s->vel[i * 3 + 1] = nv3[i * 3 + 1];
-        s->vel[i * 3 + 2] = nv3[i * 3 + 2];
-    }
-    #undef WPOS
 }
 
 /* ============================================================================
@@ -529,7 +368,7 @@ typedef struct {
      * shaders/ns.comp), so no vec3/array members (their std430 stride would
      * not match the C layout). */
     float    emit_ox, emit_oy, emit_oz;
-    float    emit_radius; ///< base radius (blast-coupled), mode scales it
+    float    emit_radius; ///< base injection radius (world units), mode scales it
     float    emit_rate;   ///< from the emission curve
     float    emit_speed;  ///< base outward speed
     float    emit_phase;  ///< normalised lifetime (mushroom: cap burst vs stem)
@@ -554,7 +393,6 @@ static inline void ns_reset(SmokeTile* restrict s, const NsParams* restrict p) {
     const uint32_t n = s->n;
     const size_t n3 = (size_t)n * n * n;
     memset(s->density, 0, n3 * sizeof(float));
-    memset(s->vel, 0, n3 * 3 * sizeof(float));
     memset(s->u, 0, (size_t)(n + 1) * n * n * sizeof(float));
     memset(s->v, 0, (size_t)n * (n + 1) * n * sizeof(float));
     memset(s->w, 0, (size_t)n * n * (n + 1) * sizeof(float));
@@ -599,7 +437,7 @@ static inline void ns_make_params(NsParams* restrict p, const SmokeTile* restric
     p->mode = fx->mode;
     p->emit_on = rate > 0.0f ? 1 : 0;
     p->emit_ox = origin[0]; p->emit_oy = origin[1]; p->emit_oz = origin[2];
-    p->emit_radius = 1.0f;   /* caller scales with the blast radius */
+    p->emit_radius = 1.0f;   /* caller sets the world-space base radius */
     p->emit_rate = rate;
     p->emit_speed = 6.0f;
     p->emit_phase = phase;
@@ -678,7 +516,7 @@ static inline void ns_boundary(SmokeTile* restrict s) {
  * The CFL clamp (|u| <= 0.45*cell/dt) bounds the backtrace displacement to
  * 0.45 cells, so g stays in [-(0.45), n-1+0.45] and ONE reflection suffices —
  * this simple form is mirrored 1:1 in shaders/ns.comp (GLSL), giving bitwise
- * parity (the general triangle-wave smoke_fold_idx agrees on this range). */
+ * parity. */
 static inline float ns_fold(float g, float n1) {
     if (g < 0.0f) g = -g;
     if (g > n1) g = 2.0f * n1 - g;
@@ -730,7 +568,7 @@ static inline float ns_perturb_sample(const NoiseVol* restrict nv, float lx, flo
 /** @brief Emission step (CPU mirror of the GPU EMIT passes): inject density
  *         + temperature in a sphere at the origin with an outward (mode-biased)
  *         velocity scattered to the MAC faces, plus seeded perturbation.
- *         Modes: burst = single blast injection; plume = sustained narrower
+ *         Modes: burst = single injection; plume = sustained narrower
  *         column biased +z; mushroom = hot compact burst (cap, phase < 0.25)
  *         + short sustained stem (tail) — the emission curve drives the rate,
  *         emit_phase the mode phase. */

@@ -17,7 +17,7 @@
 (place-node wool-sidebar-node 0 0)
 
 ;; Panels stack FLUSH right of the sidebar strip (x = sidebar-width, each
-;; top = previous bottom), top to bottom: stats, scene, light, blast, sparks,
+;; top = previous bottom), top to bottom: stats, scene, light,
 ;; smoke, then the placeholder fills the rest.
 (define wool-stats-node (load-module "stats"))
 (place-node wool-stats-node sidebar-width 0)
@@ -28,28 +28,18 @@
 (define wool-light-node (load-module "light"))
 (place-node wool-light-node sidebar-width (+ stats-height scene-height))
 
-(define wool-blast-node (load-module "blast"))
-(place-node wool-blast-node sidebar-width (+ stats-height scene-height light-height))
-
-(define wool-sparks-node (load-module "sparks"))
-(place-node wool-sparks-node sidebar-width
-            (+ stats-height scene-height light-height blast-height))
-
 (define wool-smoke-node (load-module "smoke"))
 (place-node wool-smoke-node sidebar-width
-            (+ stats-height scene-height light-height blast-height sparks-height))
+            (+ stats-height scene-height light-height))
 
 (define wool-placeholder-node (load-module "placeholder"))
 (place-node wool-placeholder-node sidebar-width
-            (+ stats-height scene-height light-height blast-height sparks-height
-               smoke-height))
+            (+ stats-height scene-height light-height smoke-height))
 
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define wool-viewport-uid viewport-uid)
 (define wool-sb-scene-uid sb-scene-uid)
 (define wool-sb-light-uid sb-light-uid)
-(define wool-sb-blast-uid sb-blast-uid)
-(define wool-sb-sparks-uid sb-sparks-uid)
 (define wool-sb-smoke-uid sb-smoke-uid)
 (define wool-sb-stats-uid sb-stats-uid)
 (define wool-sc-play-uid  sc-play-uid)
@@ -78,26 +68,6 @@
 (define wool-lt-cr-curve-uid lt-cr-curve-uid)
 (define wool-lt-cg-curve-uid lt-cg-curve-uid)
 (define wool-lt-cb-curve-uid lt-cb-curve-uid)
-(define wool-bl-en-uid     bl-en-uid)
-(define wool-bl-rad-curve-uid bl-rad-curve-uid)
-(define wool-bl-noise-uid  bl-noise-uid)
-(define wool-bl-seed-uid   bl-seed-uid)
-(define wool-bl-stretch-uid bl-stretch-uid)
-(define wool-bl-rise-curve-uid bl-rise-curve-uid)
-(define wool-bl-life-uid      bl-life-uid)
-(define wool-bl-r-uid      bl-r-uid)
-(define wool-bl-g-uid      bl-g-uid)
-(define wool-bl-b-uid      bl-b-uid)
-(define wool-sp-en-uid     sp-en-uid)
-(define wool-sp-count-uid  sp-count-uid)
-(define wool-sp-life-uid   sp-life-uid)
-(define wool-sp-spd-curve-uid sp-spd-curve-uid)
-(define wool-sp-grav-uid   sp-grav-uid)
-(define wool-sp-size-uid   sp-size-uid)
-(define wool-sp-seed-uid   sp-seed-uid)
-(define wool-sp-r-uid      sp-r-uid)
-(define wool-sp-g-uid      sp-g-uid)
-(define wool-sp-b-uid      sp-b-uid)
 (define wool-sm-en-uid     sm-en-uid)
 (define wool-sm-life-uid   sm-life-uid)
 (define wool-sm-emi-curve-uid sm-emi-curve-uid)
@@ -111,9 +81,8 @@
 (define wool-sm-r-uid      sm-r-uid)
 (define wool-sm-g-uid      sm-g-uid)
 (define wool-sm-b-uid      sm-b-uid)
-;; v2 NS solver widgets (schema keys solver/iterations/vorticity/temperature/
+;; v2 NS solver widgets (schema keys iterations/vorticity/temperature/
 ;; obstacles/mode/perturb/perturb-seed/hot + hot tint)
-(define wool-sm-solver-uid sm-solver-uid)
 (define wool-sm-iter-uid   sm-iter-uid)
 (define wool-sm-vort-uid   sm-vort-uid)
 (define wool-sm-temp-uid   sm-temp-uid)

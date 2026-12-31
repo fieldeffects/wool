@@ -7,7 +7,7 @@
 (define placeholder-width (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
 (define placeholder-height
   (max 0 (- *wool-height*
-     (+ stats-height scene-height light-height blast-height sparks-height smoke-height))))
+     (+ stats-height scene-height light-height smoke-height))))
 (define placeholder-anchors ANCHOR_NONE)
 
 (define (placeholder-descriptor)

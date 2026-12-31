@@ -6,7 +6,7 @@
  *   wool                interactive (SDL3 window + Vulkan preview; falls
  *                       back to the software overlay without a GPU)
  *   wool --headless     no window: fixed-seed scene + trigger + checks +
- *                       PPM captures (wool_headless.ppm at the blast peak,
+ *                       PPM captures (wool_headless.ppm at the emission peak,
  *                       wool_headless_smoke.ppm late in the smoke)
  *
  * Debug hooks (env): WOOL_WIN=WxH, WOOL_LOG=<path>, WOOL_PROFILE=1,
@@ -298,9 +298,7 @@ static inline int wool_run(uint32_t w, uint32_t h) {
             WoolCam cam;
             wool_cam_from_trig(&cam, &vt, ed.field->width, ed.field->height);
             preview_gpu_frame(&ed.gpu, &ed.renderer, &cam, &ed.light, ed.points, ed.point_count,
-                              ed.mats, &ed.world_mesh, &ed.blast_mesh,
-                              effect_blast_radius_at(&ed.fx, &ed.play) > 0.0f,
-                              &ed.fx, &ed.play, ed.sparks,
+                              ed.mats, &ed.world_mesh, &ed.fx, &ed.play,
                               ed.smoke_inited && ed.fx.smoke.enabled && ed.smoke_alive && ed.smoke_alpha > 0.0f ? &ed.smoke : nullptr,
                               (uint32_t)(ed.viewport_node - ed.field->node));
             WOOL_ZONE_END();
@@ -471,11 +469,9 @@ static inline int wool_run(uint32_t w, uint32_t h) {
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     wmesh_free(&ed.world_mesh);
-    wmesh_free(&ed.blast_mesh);
     wf_free(&ed.world);
     noisevol_free(&ed.noise);
     if (ed.smoke_inited) smoke_free(&ed.smoke);
-    free(ed.sparks);
     wool_sidebar_free_sprite();
     free(ed.zbuf);
     SDL_DestroyWindow(ed.window);
@@ -504,9 +500,9 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
           "terrain disabled by default (flag off, TERRAIN checkbox off)");
     {
         bool all_on = true;
-        for (int i = 0; i < 6; ++i)
+        for (int i = 0; i < 4; ++i)
             if (!ed.sb[i] || ed.sb[i]->value[CP_COARSE] < 0.5f) all_on = false;
-        CHECK(all_on, "all sidebar panel toggles default ON (scene/light/blast/sparks/smoke/stats)");
+        CHECK(all_on, "all sidebar panel toggles default ON (scene/light/smoke/stats)");
     }
     ed.terrain_on = true;   /* headless renders the full terrain scene */
     if (ed.sc_terrain) {
@@ -520,17 +516,13 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     /* Clamp the layer lifetimes so the expire + smoke-fade checks complete
      * inside the 200-frame budget — AND write them into the rack widgets,
      * because wool_poll_rack re-reads the widgets into ed.fx every frame
-     * (the s7-declared widget defaults, e.g. blast LIFE=6, would otherwise
+     * (the s7-declared widget defaults would otherwise
      * stretch maxlife past the loop). WOOL_HEADLESS_FULLFX=1 keeps the full
      * defaults for late-frame captures. */
     if (!getenv("WOOL_HEADLESS_FULLFX")) {
         ed.fx.light.lifetime = 1.2f;
-        ed.fx.blast.lifetime = 0.8f;
-        ed.fx.sparks.lifetime = 1.5f;
         ed.fx.smoke.lifetime = 3.0f;
         if (ed.lt_life) ed.lt_life->value[CP_COARSE] = 1.2f;
-        if (ed.bl_life) ed.bl_life->value[CP_COARSE] = 0.8f;
-        if (ed.sp_life) ed.sp_life->value[CP_COARSE] = 1.5f;
         if (ed.sm_life) ed.sm_life->value[CP_COARSE] = 3.0f;
     }
     wool_noise_load(&ed);
@@ -567,7 +559,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
         Effect b;
         effect_defaults(&b);
         b.smoke.dissipation += 0.123f;
-        b.sparks.count += 7;
         CHECK(effect_load(&b, "test-out/headless_fx.scm", ed.s7), "effect_load parsed the saved table");
         CHECK(memcmp(&b, &ed.fx, sizeof(Effect)) == 0, "save->load round-trip is bit-identical");
     }
@@ -626,7 +617,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             field_frame_flush(&out);
         }
     }
-    CHECK(mesh_px > 20000, "scene+effect pixels rendered at the blast peak (%llu)",
+    CHECK(mesh_px > 20000, "scene+effect pixels rendered at the emission peak (%llu)",
           (unsigned long long)mesh_px);
     CHECK(fx_px > 20000, "scene pixels rendered late in the smoke (%llu)",
           (unsigned long long)fx_px);
@@ -635,7 +626,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
           ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
     CHECK(!ed.play.active, "effect expired after its lifetime");
-    CHECK(marker_px == 0, "origin marker removed — no teal diamond at the blast position while playing (%llu px)",
+    CHECK(marker_px == 0, "origin marker removed — no teal diamond at the trigger position while playing (%llu px)",
           (unsigned long long)marker_px);
     CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f at frame 30)", alpha30);
     CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
@@ -1007,7 +998,6 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
             wfield_compute_sdf(&f);
             Effect e;
             effect_defaults(&e);
-            e.smoke.solver = WOOL_SOLVER_NS;
             e.smoke.obstacles = 1;
             e.smoke.mode = WOOL_SMOKE_BURST;
             e.smoke.buoyancy = 2.2f;
@@ -1163,11 +1153,9 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     WOOL_LOG("[headless] done: %d failures\n", g_fail_count);
     const int rc = g_fail_count > 100 ? 100 : g_fail_count;
     wmesh_free(&ed.world_mesh);
-    wmesh_free(&ed.blast_mesh);
     wf_free(&ed.world);
     noisevol_free(&ed.noise);
     if (ed.smoke_inited) smoke_free(&ed.smoke);
-    free(ed.sparks);
     wool_sidebar_free_sprite();
     free(ed.zbuf);
     fieldDestroyField(ed.field);

@@ -29,7 +29,7 @@ typedef struct {
     float    bw[W_BLEND_MAX];             ///< 16  unused (zeroed)
 } WVertex;                                ///< 64 bytes
 
-/** @brief A triangle-soup mesh (the extracted world, the blast core, …). */
+/** @brief A triangle-soup mesh (the extracted world). */
 typedef struct {
     WVertex* v;
     uint32_t vert_count;   ///< 6 per emitted quad

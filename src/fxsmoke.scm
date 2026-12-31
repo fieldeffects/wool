@@ -2,11 +2,10 @@
  | src/fxsmoke.scm — the SMOKE layer group: the volumetric layer (sanctioned
  | effects-overlay carve-out, see AGENTS.md). Row map: 0 group label, 1 EN, 2
  | LIFE, 3..5 EMISSION curve, 6 BUOY, 7 DISS, 8 EXPAND, 9 SIZE, 10 GRID, 11
- | STEPS, 12 SEED, 13..15 R/G/B, then the v2 NS solver block: 16 SOLVER, 17
- | ITER, 18 VORT, 19 TEMP, 20 OBST, 21 MODE, 22 PERT, 23 PSEED, 24 HOTEN,
- | 25..27 HOT R/G/B.
+ | STEPS, 12 SEED, 13..15 R/G/B, then the NS solver block: 16 ITER, 17 VORT,
+ | 18 TEMP, 19 OBST, 20 MODE, 21 PERT, 22 PSEED, 23 HOTEN, 24..26 HOT R/G/B.
  | GRID/STEPS/SIZE/ITER are amounts (resolution, step count, cloud scale,
- | iteration count) -> ribbon sliders; SOLVER/MODE are indices -> ribbon;
+ | iteration count) -> ribbon sliders; MODE is an index -> ribbon;
  | the rest tune -> grip.
  |#
 (define smoke-id       (encode-uid mt-smoke 0 pt-node 0))
@@ -37,9 +36,7 @@
 (define sm-b-label-uid (encode-uid mt-smoke 0 pt-text 13))
 (define sm-scale-uid (encode-uid mt-smoke 0 pt-control 13))
 (define sm-scale-label-uid (encode-uid mt-smoke 0 pt-text 14))
-;; v2 NS solver block (additive; schema keys are optional, defaults in C)
-(define sm-solver-uid   (encode-uid mt-smoke 0 pt-control 14))  ; 0=curl 1=ns
-(define sm-solver-label-uid (encode-uid mt-smoke 0 pt-text 15))
+;; NS solver block (additive; schema keys are optional, defaults in C)
 (define sm-iter-uid     (encode-uid mt-smoke 0 pt-control 15))  ; Jacobi iterations
 (define sm-iter-label-uid (encode-uid mt-smoke 0 pt-text 16))
 (define sm-vort-uid     (encode-uid mt-smoke 0 pt-control 16))  ; confinement eps
@@ -64,7 +61,7 @@
 (define sm-hotb-label-uid (encode-uid mt-smoke 0 pt-text 26))
 
 (define smoke-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
-(define smoke-height (+ (ui-row 28) ui-row-h ui-pad))
+(define smoke-height (+ (ui-row 27) ui-row-h ui-pad))
 (define smoke-anchors ANCHOR_NONE)
 
 (define (smoke-descriptor)
@@ -100,28 +97,26 @@
                        ui-slider-w 0.24 0 1 0.05 0.01)
       (ui-label-slider smoke-id sm-b-label-uid sm-b-uid "B" (ui-row 15)
                        ui-slider-w 0.26 0 1 0.05 0.01)
-      ;; --- v2 NS solver block ---
-      ;; SOLVER (0=curl, 1=ns) and MODE (0 burst, 1 plume, 2 mushroom) are
-      ;; indices -> ribbon; ITER is an amount -> ribbon; the rest tune -> grip
-      (ui-ribbon-label-slider smoke-id sm-solver-label-uid sm-solver-uid "SOLVER" (ui-row 16)
-                       ui-slider-w 1 0 1 1 0)
-      (ui-ribbon-label-slider smoke-id sm-iter-label-uid sm-iter-uid "ITER" (ui-row 17)
+      ;; --- NS solver block ---
+      ;; MODE (0 burst, 1 plume, 2 mushroom) is an index -> ribbon; ITER is
+      ;; an amount -> ribbon; the rest tune -> grip
+      (ui-ribbon-label-slider smoke-id sm-iter-label-uid sm-iter-uid "ITER" (ui-row 16)
                        ui-slider-w 60 8 96 4 0)
-      (ui-label-slider smoke-id sm-vort-label-uid sm-vort-uid "VORT" (ui-row 18)
+      (ui-label-slider smoke-id sm-vort-label-uid sm-vort-uid "VORT" (ui-row 17)
                        ui-slider-w 0.15 0 1 0.05 0.01)
-      (ui-label-slider smoke-id sm-temp-label-uid sm-temp-uid "TEMP" (ui-row 19)
+      (ui-label-slider smoke-id sm-temp-label-uid sm-temp-uid "TEMP" (ui-row 18)
                        ui-slider-w 1.0 0 4 0.1 0.02)
-      (ui-toggle-label smoke-id sm-obst-uid sm-obst-label-uid "OBST" ui-pad (ui-row 20) 1)
-      (ui-ribbon-label-slider smoke-id sm-mode-label-uid sm-mode-uid "MODE" (ui-row 21)
+      (ui-toggle-label smoke-id sm-obst-uid sm-obst-label-uid "OBST" ui-pad (ui-row 19) 1)
+      (ui-ribbon-label-slider smoke-id sm-mode-label-uid sm-mode-uid "MODE" (ui-row 20)
                        ui-slider-w 0 0 2 1 0)
-      (ui-label-slider smoke-id sm-pert-label-uid sm-pert-uid "PERT" (ui-row 22)
+      (ui-label-slider smoke-id sm-pert-label-uid sm-pert-uid "PERT" (ui-row 21)
                        ui-slider-w 0.2 0 1 0.05 0.01)
-      (ui-label-slider smoke-id sm-pseed-label-uid sm-pseed-uid "PSEED" (ui-row 23)
+      (ui-label-slider smoke-id sm-pseed-label-uid sm-pseed-uid "PSEED" (ui-row 22)
                        ui-slider-w 20260130 1 99999999 1 0)
-      (ui-toggle-label smoke-id sm-hoten-uid sm-hoten-label-uid "HOT" ui-pad (ui-row 24) 0)
-      (ui-label-slider smoke-id sm-hotr-label-uid sm-hotr-uid "HOTR" (ui-row 25)
+      (ui-toggle-label smoke-id sm-hoten-uid sm-hoten-label-uid "HOT" ui-pad (ui-row 23) 0)
+      (ui-label-slider smoke-id sm-hotr-label-uid sm-hotr-uid "HOTR" (ui-row 24)
                        ui-slider-w 1.0 0 1 0.05 0.01)
-      (ui-label-slider smoke-id sm-hotg-label-uid sm-hotg-uid "HOTG" (ui-row 26)
+      (ui-label-slider smoke-id sm-hotg-label-uid sm-hotg-uid "HOTG" (ui-row 25)
                        ui-slider-w 0.9 0 1 0.05 0.01)
-      (ui-label-slider smoke-id sm-hotb-label-uid sm-hotb-uid "HOTB" (ui-row 27)
+      (ui-label-slider smoke-id sm-hotb-label-uid sm-hotb-uid "HOTB" (ui-row 26)
                        ui-slider-w 0.8 0 1 0.05 0.01))))

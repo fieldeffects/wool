@@ -129,7 +129,7 @@ static inline float wf_fbm(uint32_t seed, float x, float y, int octaves) {
     return sum / norm;
 }
 
-/** @brief 3D value noise (for the smoke noise volume and the blast blob
+/** @brief 3D value noise (for the smoke noise volume and the injection
  *         displacement) — same hash family, one more axis. */
 static inline float wf_vnoise3d(uint32_t seed, float x, float y, float z) {
     const int32_t xi = (int32_t)floorf(x), yi = (int32_t)floorf(y), zi = (int32_t)floorf(z);

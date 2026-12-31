@@ -277,7 +277,7 @@ static inline void wool_viewport_draw(Entity* restrict entity) {
         field_draw_ltrb_f(hlayer, &old, 0);
         ext->hover_px_valid = false;
     }
-    /* NOTE: no effect-origin marker is drawn — the teal diamond at the blast's
+    /* NOTE: no effect-origin marker is drawn — the teal diamond at the
      * initial position was removed on request (it read as a stray rectangle
      * over the scene). The hover cross below is the only TL marker. */
     if (ext->org_px_valid) {

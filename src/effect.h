@@ -1,12 +1,12 @@
 /**
  * @file src/effect.h
  * @brief Wool's effect model — a time-parameterized composition of four
- *        layers (light / blast / sparks / smoke), each driven by curves and
+ *        layers (light / smoke), each driven by curves and
  *        sliders. Stage 1 is a RACK, not a node editor.
  *
  * Export format (the loom connection): one s7 file per effect — an
  * association list with (version 1) first, then named parameter blocks per
- * layer: (light …) (blast …) (sparks …) (smoke …). Curves are stored as
+ * layer: (light …) (smoke …). Curves are stored as
  * control-point arrays ((t v) …) with t normalised to [0,1] over the layer's
  * lifetime. Human-editable, hot-reloadable: the file is parsed with the real
  * s7 reader (effect_load), never with ad-hoc text scanning. Loom's loader
@@ -93,7 +93,7 @@ static inline float wcurve_peak(const WCurve* restrict c) {
     return m;
 }
 
-/* --- the four layers ---------------------------------------------------------- */
+/* --- the two layers ----------------------------------------------------------- */
 
 /** @brief LIGHT — one transient point light driving the preview's point-light
  *         path (loom's unshadowed, distance-attenuated Lambert). The radius
@@ -111,38 +111,7 @@ typedef struct {
     float  ox, oy, oz;    ///< position offset from the hit point
 } FxLight;
 
-/** @brief BLAST core — a small dynamic mesh (analytic sphere deformed by the
- *         noise volume) scaled along the radius curve, emissive material. */
-typedef struct {
-    bool     enabled;
-    float    lifetime;
-    WCurve   radius;       ///< world radius over normalised lifetime
-    WCurve   rise;         ///< world z-offset over normalised lifetime (fireball /
-                           ///< mushroom stem rises; default flat 0)
-    float    noise_amp;   ///< displacement amplitude (cells)
-    uint32_t noise_seed;
-    float    stretch;     ///< vertical (z) stretch
-    float    r, g, b;    ///< emissive colour
-} FxBlast;
-
-/** @brief SPARKS — GPU-analytic particles: spawn state seeded from the blast
- *         noise seed; p += v*t and v.z -= g*t^2 are computed in the SHADER from
- *         spawn state (zero per-frame CPU update on the GPU path; the CPU
- *         path evaluates the identical formula for the headless capture). */
-typedef struct {
-    bool     enabled;
-    float    lifetime;
-    uint32_t count;       ///< particle count (a rack amount)
-    WCurve   speed;       ///< initial speed scale over normalised lifetime
-    float    gravity;     ///< downward acceleration (world z)
-    float    size;        ///< billboard size (world units)
-    uint32_t seed;
-    float    r, g, b;
-} FxSparks;
-
-/* --- smoke solver / emission enums (exported as s7 symbols) --------------- */
-#define WOOL_SOLVER_CURL 0   ///< v1 fake (semi-Lagrangian + buoyancy + curl noise)
-#define WOOL_SOLVER_NS   1   ///< v2: incompressible Navier–Stokes on the MAC grid
+/* --- smoke emission mode enums (exported as s7 symbols) ------------------- */
 #define WOOL_SMOKE_BURST    0
 #define WOOL_SMOKE_PLUME    1
 #define WOOL_SMOKE_MUSHROOM 2
@@ -150,17 +119,16 @@ typedef struct {
 /** @brief SMOKE — the volumetric layer (the sanctioned effects-overlay
  *         carve-out, see AGENTS.md): a coarse 3D grid raymarched per pixel
  *         with analytic lighting in a separate effects pass.
- *         v2 (solver = ns) runs Stam-style stable fluids on a staggered MAC
- *         grid coupled to the voxel terrain (see src/smoke.h); (solver curl)
- *         keeps the v1 model alive — in loom that is the far-field LOD
- *         impostor while near effects run full NS (the loom loader PR needs
- *         the same knob). All v2 keys are OPTIONAL in the s7 table: old
+ *         runs Stam-style incompressible Navier–Stokes on a staggered MAC
+ *         grid coupled to the voxel terrain (see src/smoke.h) — since v2 this
+ *         is the ONLY solver (a `(solver …)` key in an old v1 file is
+ *         ignored on load). All v2 keys are OPTIONAL in the s7 table: old
  *         effect files load unchanged and get these solver-default fallbacks. */
 typedef struct {
     bool     enabled;
     float    lifetime;
     WCurve   emission;    ///< density injection rate over normalised lifetime
-    float    buoyancy;    ///< upward acceleration per unit density (curl) / buoyancy gain (ns)
+    float    buoyancy;    ///< buoyancy gain driving the NS temperature force
     float    dissipation; ///< per-second fractional mass loss
     float    expansion;   ///< grid growth factor per second
     float    scale;       ///< whole-cloud size multiplier (tile size + injection radius)
@@ -169,7 +137,6 @@ typedef struct {
     uint32_t seed;        ///< noise volume seed
     float    r, g, b;     ///< tint (cool tint for the ns temperature lerp)
     /* --- v2 keys (additive; version stays 1) --- */
-    int      solver;       ///< WOOL_SOLVER_*: ns | curl
     uint32_t iterations;   ///< Jacobi pressure iterations (default 30)
     float    vorticity;    ///< vorticity confinement strength ε (default 0.15)
     float    temperature;  ///< temperature scale driving buoyancy (default 1.0)
@@ -186,8 +153,6 @@ typedef struct {
     int      version;
     char     name[64];
     FxLight  light;
-    FxBlast  blast;
-    FxSparks sparks;
     FxSmoke  smoke;
 } Effect;
 
@@ -217,27 +182,6 @@ static inline void effect_defaults(Effect* e) {
       wcurve_init(&e->light.intensity, 3, tv); }
     e->light.radius = 10.0f;
     e->light.ox = 0.0f; e->light.oy = 0.0f; e->light.oz = 1.5f;
-    /* blast */
-    e->blast.enabled = true;
-    e->blast.lifetime = 0.8f;
-    { const float tv[] = { 0.0f, 0.5f, 0.12f, 9.0f, 0.5f, 2.5f, 1.0f, 0.0f };
-      wcurve_init(&e->blast.radius, 4, tv); }
-    { const float tv[] = { 0.0f, 0.0f, 1.0f, 0.0f };   /* flat rise = no z-offset */
-      wcurve_init(&e->blast.rise, 2, tv); }
-    e->blast.noise_amp = 0.6f;
-    e->blast.noise_seed = 20260101u;
-    e->blast.stretch = 1.8f;
-    e->blast.r = 1.0f; e->blast.g = 0.8f; e->blast.b = 0.4f;
-    /* sparks */
-    e->sparks.enabled = true;
-    e->sparks.lifetime = 1.5f;
-    e->sparks.count = 220;
-    { const float tv[] = { 0.0f, 14.0f, 1.0f, 6.0f };
-      wcurve_init(&e->sparks.speed, 2, tv); }
-    e->sparks.gravity = 9.0f;
-    e->sparks.size = 0.35f;
-    e->sparks.seed = 777u;
-    e->sparks.r = 1.0f; e->sparks.g = 0.7f; e->sparks.b = 0.3f;
     /* smoke */
     e->smoke.enabled = true;
     e->smoke.lifetime = 3.0f;
@@ -252,7 +196,6 @@ static inline void effect_defaults(Effect* e) {
     e->smoke.seed = 4242u;
     e->smoke.r = 0.25f; e->smoke.g = 0.24f; e->smoke.b = 0.26f;
     /* v2 solver defaults (solver-default fallbacks for old effect files) */
-    e->smoke.solver = WOOL_SOLVER_NS;
     /* Default 60, not 30: wool-tests measures the post-projection divergence
      * residual vs iteration count (steady emission, warm-started Jacobi):
      * 20 -> 6.8e-2, 30 -> 1.4e-2, 40 -> 1.6e-3, 60 -> 2.8e-4, 80 -> 1.7e-4.
@@ -295,19 +238,6 @@ static inline bool effect_save(const Effect* e, const char* path) {
     fx_write_curve(f, "intensity", &e->light.intensity);
     fprintf(f, " (radius %.9g) (offset %.9g %.9g %.9g))\n",
             (double)e->light.radius, (double)e->light.ox, (double)e->light.oy, (double)e->light.oz);
-    fprintf(f, " (blast (enabled %d) (lifetime %.9g)",
-            e->blast.enabled ? 1 : 0, (double)e->blast.lifetime);
-    fx_write_curve(f, "radius", &e->blast.radius);
-    fx_write_curve(f, "rise", &e->blast.rise);
-    fprintf(f, " (noise %.9g) (seed %u) (stretch %.9g) (color %.9g %.9g %.9g))\n",
-            (double)e->blast.noise_amp, e->blast.noise_seed, (double)e->blast.stretch,
-            (double)e->blast.r, (double)e->blast.g, (double)e->blast.b);
-    fprintf(f, " (sparks (enabled %d) (lifetime %.9g) (count %u)",
-            e->sparks.enabled ? 1 : 0, (double)e->sparks.lifetime, e->sparks.count);
-    fx_write_curve(f, "speed", &e->sparks.speed);
-    fprintf(f, " (gravity %.9g) (size %.9g) (seed %u) (color %.9g %.9g %.9g))\n",
-            (double)e->sparks.gravity, (double)e->sparks.size, e->sparks.seed,
-            (double)e->sparks.r, (double)e->sparks.g, (double)e->sparks.b);
     fprintf(f, " (smoke (enabled %d) (lifetime %.9g)",
             e->smoke.enabled ? 1 : 0, (double)e->smoke.lifetime);
     fx_write_curve(f, "emission", &e->smoke.emission);
@@ -316,11 +246,8 @@ static inline bool effect_save(const Effect* e, const char* path) {
             (double)e->smoke.scale,
             e->smoke.grid, e->smoke.steps, e->smoke.seed,
             (double)e->smoke.r, (double)e->smoke.g, (double)e->smoke.b);
-    /* v2 keys (additive, version stays 1). (solver curl) keeps the v1 model
-     * alive — in loom it is the far-field LOD impostor while near effects
-     * run full NS; the loom loader PR needs the same knob. */
-    fprintf(f, " (solver %s) (iterations %u) (vorticity %.9g) (temperature %.9g)",
-            e->smoke.solver == WOOL_SOLVER_NS ? "ns" : "curl",
+    /* v2 keys (additive, version stays 1) */
+    fprintf(f, " (iterations %u) (vorticity %.9g) (temperature %.9g)",
             e->smoke.iterations, (double)e->smoke.vorticity, (double)e->smoke.temperature);
     if (e->smoke.has_hot)
         fprintf(f, " (hot %.9g %.9g %.9g)", (double)e->smoke.hot[0],
@@ -362,7 +289,7 @@ static inline bool fx_bool(s7_scheme* s7, s7_pointer alist, const char* key, boo
     s7_pointer v = fx_val(s7, alist, key);
     return (s7_is_integer(v) || s7_is_real(v)) ? (s7_real(v) != 0.0) : def;
 }
-/** @brief Symbol-valued enum key, e.g. (solver ns) | (mode mushroom).
+/** @brief Symbol-valued enum key, e.g. (mode mushroom).
  *         Returns: -1 = key missing (keep def), 0/1/2 = match against
  *         name0/name1/name2, -2 = some other symbol (keep def, forward-
  *         compatible). Integers map 0/1/2 directly. */
@@ -463,28 +390,9 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->light.radius    = fx_real(s7, L, "radius", e->light.radius);
         fx_vec3(s7, L, "offset", &e->light.ox, &e->light.oy, &e->light.oz);
     }
-    s7_pointer B = fx_block(s7, alist, "blast");
-    if (s7_is_list(s7, B)) {
-        e->blast.enabled   = fx_bool(s7, B, "enabled", e->blast.enabled);
-        e->blast.lifetime  = fx_real(s7, B, "lifetime", e->blast.lifetime);
-        fx_curve(s7, B, "radius", &e->blast.radius);
-        fx_curve(s7, B, "rise", &e->blast.rise);
-        e->blast.noise_amp = fx_real(s7, B, "noise", e->blast.noise_amp);
-        e->blast.noise_seed = (uint32_t)fx_int(s7, B, "seed", e->blast.noise_seed);
-        e->blast.stretch   = fx_real(s7, B, "stretch", e->blast.stretch);
-        fx_color(s7, B, "color", &e->blast.r, &e->blast.g, &e->blast.b);
-    }
-    s7_pointer S = fx_block(s7, alist, "sparks");
-    if (s7_is_list(s7, S)) {
-        e->sparks.enabled   = fx_bool(s7, S, "enabled", e->sparks.enabled);
-        e->sparks.lifetime  = fx_real(s7, S, "lifetime", e->sparks.lifetime);
-        e->sparks.count     = (uint32_t)fx_int(s7, S, "count", e->sparks.count);
-        fx_curve(s7, S, "speed", &e->sparks.speed);
-        e->sparks.gravity   = fx_real(s7, S, "gravity", e->sparks.gravity);
-        e->sparks.size      = fx_real(s7, S, "size", e->sparks.size);
-        e->sparks.seed      = (uint32_t)fx_int(s7, S, "seed", e->sparks.seed);
-        fx_color(s7, S, "color", &e->sparks.r, &e->sparks.g, &e->sparks.b);
-    }
+    /* note: (blast …) / (sparks …) blocks and the (solver …) key in old
+     * effect files are intentionally IGNORED (those layers were removed and
+     * NS is the only solver; version stays 1, old files load) */
     s7_pointer K = fx_block(s7, alist, "smoke");
     if (s7_is_list(s7, K)) {
         e->smoke.enabled   = fx_bool(s7, K, "enabled", e->smoke.enabled);
@@ -498,12 +406,8 @@ static inline bool effect_load(Effect* e, const char* path, s7_scheme* s7) {
         e->smoke.steps       = (uint32_t)fx_int(s7, K, "steps", e->smoke.steps);
         e->smoke.seed        = (uint32_t)fx_int(s7, K, "seed", e->smoke.seed);
         fx_color(s7, K, "color", &e->smoke.r, &e->smoke.g, &e->smoke.b);
-        /* v2 keys — all optional; missing keys keep the solver defaults */
-        {
-            const int sv = fx_enum3(s7, K, "solver", "curl", "ns", "ns");
-            if (sv == 0) e->smoke.solver = WOOL_SOLVER_CURL;
-            else if (sv == 1) e->smoke.solver = WOOL_SOLVER_NS;
-        }
+        /* v2 keys — all optional; missing keys keep the solver defaults
+         * (a `(solver …)` key is ignored: NS is the only solver) */
         e->smoke.iterations  = (uint32_t)fx_int(s7, K, "iterations", e->smoke.iterations);
         e->smoke.vorticity   = fx_real(s7, K, "vorticity", e->smoke.vorticity);
         e->smoke.temperature = fx_real(s7, K, "temperature", e->smoke.temperature);
@@ -539,21 +443,6 @@ static inline bool effect_light_at(const Effect* e, const EffectPlay* p, WoolPoi
     return true;
 }
 
-/** @brief The blast layer's radius/stretch at time t (0 when expired). */
-static inline float effect_blast_radius_at(const Effect* e, const EffectPlay* p) {
-    if (!e->blast.enabled || !p->active || p->t > e->blast.lifetime) return 0.0f;
-    const float lt = e->blast.lifetime > 1e-6f ? p->t / e->blast.lifetime : 1.0f;
-    return wcurve_eval(&e->blast.radius, lt);
-}
-
-/** @brief The blast layer's z-rise at time t (0 when expired) — the fireball /
- *         mushroom stem lifts off over its lifetime. */
-static inline float effect_blast_rise_at(const Effect* e, const EffectPlay* p) {
-    if (!e->blast.enabled || !p->active || p->t > e->blast.lifetime) return 0.0f;
-    const float lt = e->blast.lifetime > 1e-6f ? p->t / e->blast.lifetime : 1.0f;
-    return wcurve_eval(&e->blast.rise, lt);
-}
-
 /** @brief The smoke layer's emission rate at time t (0 when expired). */
 static inline float effect_smoke_emission_at(const Effect* e, const EffectPlay* p) {
     if (!e->smoke.enabled || !p->active || p->t > e->smoke.lifetime) return 0.0f;
@@ -574,50 +463,3 @@ static inline float effect_smoke_alpha_at(const Effect* restrict e, const Effect
     return peak > 1e-6f ? fminf(fmaxf(v / peak, 0.0f), 1.0f) : 0.0f;
 }
 
-/** @brief Spark spawn record (shared by the GPU vertex buffer and the CPU
- *         path): p(t) = pos + dir*speed*t, with p.z -= 0.5*g*t^2 — computed in
- *         the shader from this state (zero per-frame CPU update on the GPU
- *         path). */
-typedef struct {
-    float pos[3];
-    float dir[3];
-    float speed;
-    float size;
-    uint32_t seed;
-} WSpark;
-
-/** @brief Spawn the spark set deterministically from the sparks layer's seed
- *         (blast noise seed mixed in), on a sphere around the origin. */
-static inline void effect_sparks_spawn(const Effect* e, const EffectPlay* p, WSpark* out) {
-    const uint32_t n = e->sparks.count;
-    const float r0 = 0.5f + 0.5f * fabsf(effect_blast_radius_at(e, p));
-    const float sp0 = wcurve_eval(&e->sparks.speed, 0.0f);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t h1 = wf_hash3d((int32_t)i, 1, 0, e->sparks.seed ^ e->blast.noise_seed);
-        const uint32_t h2 = wf_hash3d((int32_t)i, 2, 0, e->sparks.seed ^ e->blast.noise_seed);
-        const uint32_t h3 = wf_hash3d((int32_t)i, 3, 0, e->sparks.seed ^ e->blast.noise_seed);
-        /* uniform-ish direction on the sphere from 3 hashes */
-        const float z  = ((float)(h1 >> 8) / 16777216.0f) * 2.0f - 1.0f;
-        const float ph = ((float)(h2 >> 8) / 16777216.0f) * 6.2831853f;
-        const float rr = sqrtf(fmaxf(0.0f, 1.0f - z * z));
-        WSpark* s = &out[i];
-        s->dir[0] = rr * cosf(ph);
-        s->dir[1] = rr * sinf(ph);
-        s->dir[2] = z;
-        s->pos[0] = p->ox + s->dir[0] * r0;
-        s->pos[1] = p->oy + s->dir[1] * r0;
-        s->pos[2] = p->oz + s->dir[2] * r0;
-        const float vary = 0.5f + ((float)(h3 >> 8) / 16777216.0f);
-        s->speed = sp0 * vary;
-        s->size = e->sparks.size * (0.6f + 0.4f * vary);
-        s->seed = h1;
-    }
-}
-
-/** @brief CPU-side spark position at time t (identical formula to the spark
- *         vertex shader: p += v*t; v.z -= g*t^2 integrated as -0.5*g*t^2). */
-static inline void effect_spark_pos_at(const Effect* e, const WSpark* s, float t, float out[3]) {
-    out[0] = s->pos[0] + s->dir[0] * s->speed * t;
-    out[1] = s->pos[1] + s->dir[1] * s->speed * t;
-    out[2] = s->pos[2] + s->dir[2] * s->speed * t - 0.5f * e->sparks.gravity * t * t;
-}

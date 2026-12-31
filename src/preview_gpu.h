@@ -10,7 +10,6 @@
  *            backend render pass, clipped to the viewport node via the SN
  *            stencil (overlay pass, same as loom),
  *        plus wool's two sanctioned EFFECT passes (see AGENTS.md carve-out):
- *          - sparks: GPU-analytic instanced billboards drawn in the mesh pass
  *            (spawn state uploaded per trigger; p += v·t, v.z -= g·t² in the
  *            vertex shader; zero per-frame CPU update),
  *          - smoke: an effects-local raymarch of the density tile, drawn as a
@@ -56,14 +55,6 @@ static const char pg_overlay_frag_spv_data[] = {
     #embed "../shaders/overlay.frag.spv"
     , 0
 };
-static const char pg_spark_vert_spv_data[] = {
-    #embed "../shaders/spark.vert.spv"
-    , 0
-};
-static const char pg_spark_frag_spv_data[] = {
-    #embed "../shaders/spark.frag.spv"
-    , 0
-};
 static const char pg_smoke_vert_spv_data[] = {
     #embed "../shaders/smoke.vert.spv"
     , 0
@@ -77,7 +68,7 @@ static const char pg_smoke_frag_spv_data[] = {
  *         member-for-member (std140: mat4 64B, vec4 16B, no padding traps).
  *         pcols[i].w packs the point-light attenuation radius (r = 1 is
  *         exactly loom's att = I/(1+0.02 d²)); emis[] is wool's emissive
- *         extension (blast core = material 7). */
+ *         extension (emissive material 7). */
 typedef struct {
     float vp[16];
     float light_vp[16];
@@ -89,15 +80,6 @@ typedef struct {
     float pcols[4][4];   /* rgb colour, w attenuation radius */
     float emis[8][4];    /* rgb emissive, a strength */
 } PGpuUBO;
-
-/** @brief Spark-pass UBO — matches shaders/spark.vert. */
-typedef struct {
-    float vp[16];
-    float time[4];       /* x effect time, y lifetime, z gravity */
-    float col[4];        /* rgb spark colour */
-    float camRight[4];   /* world-space screen-right per pixel */
-    float camUp[4];      /* world-space screen-up per pixel */
-} SparkUBO;
 
 /** @brief Smoke-pass UBO — matches shaders/smoke.frag. */
 typedef struct {
@@ -169,19 +151,6 @@ typedef struct {
     VkPipeline            overlay_pipeline;
     VkDescriptorSet       overlay_set;
 
-    /* sparks: instanced billboards inside the mesh pass */
-    VkDescriptorSetLayout spark_dsl;
-    VkPipelineLayout      spark_layout;
-    VkPipeline            spark_pipeline;
-    VkBuffer              spark_ubo_buf[VK_MAX_FRAMES_IN_FLIGHT];
-    VkDeviceMemory        spark_ubo_mem[VK_MAX_FRAMES_IN_FLIGHT];
-    void*                 spark_ubo_map[VK_MAX_FRAMES_IN_FLIGHT];
-    VkDescriptorSet       spark_sets[VK_MAX_FRAMES_IN_FLIGHT];
-    PGMeshBuf             spark_buf;      /* WSpark records, uploaded per trigger */
-    VkBuffer              quad_buf;       /* 6 x vec2 corners */
-    VkDeviceMemory        quad_mem;
-    void*                 quad_map;
-    uint32_t              spark_count;
 
     /* smoke: fullscreen raymarch inside the backend render pass. v2: the
      * raymarch samples the (density, temp) cell SSBO directly — binding 1 of
@@ -224,7 +193,7 @@ typedef struct {
     NsParams              ns_reset_params;
     double                ns_record_ms;   /* host time spent recording dispatches ([perf] only) */
 
-    PGMeshBuf world, blast;
+    PGMeshBuf world;
     WoolAabb  world_aabb;
     uint32_t  world_aabb_rev;
 } PreviewGpu;
@@ -594,7 +563,7 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = 2, .pDynamicStates = dyn,
     };
-    /* premultiplied blend used by overlay + sparks + smoke */
+    /* premultiplied blend used by overlay + smoke */
     VkPipelineColorBlendAttachmentState oblend = {
         .blendEnable = VK_TRUE,
         .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
@@ -720,70 +689,6 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
     vkDestroyShaderModule(dev, ofs, nullptr);
     if (r != VK_SUCCESS) return false;
 
-    /* --- spark pipeline (inside the mesh pass, after opaque) --- */
-    VkDescriptorSetLayoutBinding sb = {
-        0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr,
-    };
-    VkDescriptorSetLayoutCreateInfo sdl = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 1, .pBindings = &sb,
-    };
-    if (vkCreateDescriptorSetLayout(dev, &sdl, nullptr, &g->spark_dsl) != VK_SUCCESS) return false;
-    VkPipelineLayoutCreateInfo skpl = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &g->spark_dsl,
-    };
-    if (vkCreatePipelineLayout(dev, &skpl, nullptr, &g->spark_layout) != VK_SUCCESS) return false;
-    /* binding 0: WSpark records, per-instance; binding 1: quad corners, per-vertex */
-    VkVertexInputBindingDescription sbind[2] = {
-        { 0, sizeof(WSpark), VK_VERTEX_INPUT_RATE_INSTANCE },
-        { 1, 2 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX },
-    };
-    VkVertexInputAttributeDescription sattr[5] = {
-        { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(WSpark, pos) },
-        { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(WSpark, dir) },
-        { 2, 0, VK_FORMAT_R32G32_SFLOAT,   offsetof(WSpark, speed) },
-        { 3, 0, VK_FORMAT_R32_UINT,        offsetof(WSpark, seed) },
-        { 5, 1, VK_FORMAT_R32G32_SFLOAT,   0 },
-    };
-    VkPipelineVertexInputStateCreateInfo svi = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount = 2, .pVertexBindingDescriptions = sbind,
-        .vertexAttributeDescriptionCount = 5, .pVertexAttributeDescriptions = sattr,
-    };
-    VkShaderModule kvs = vk_create_shader_module(dev, (const uint32_t*)pg_spark_vert_spv_data,
-                                                 sizeof(pg_spark_vert_spv_data));
-    VkShaderModule kfs = vk_create_shader_module(dev, (const uint32_t*)pg_spark_frag_spv_data,
-                                                 sizeof(pg_spark_frag_spv_data));
-    VkPipelineShaderStageCreateInfo kstages[2] = {
-        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-          .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = kvs, .pName = "main" },
-        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = kfs, .pName = "main" },
-    };
-    VkPipelineDepthStencilStateCreateInfo kds = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE,   /* emissive, no occlusion write */
-        .depthCompareOp = VK_COMPARE_OP_LESS,
-    };
-    VkGraphicsPipelineCreateInfo kgp = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount = 2, .pStages = kstages,
-        .pVertexInputState = &svi, .pInputAssemblyState = &ia,
-        .pViewportState = &vp, .pRasterizationState = &rs,
-        .pMultisampleState = &ms, .pDepthStencilState = &kds,
-        .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-            .attachmentCount = 1, .pAttachments = &oblend },
-        .pDynamicState = &dy,
-        .layout = g->spark_layout, .renderPass = g->mesh_pass, .subpass = 0,
-    };
-    r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &kgp, nullptr, &g->spark_pipeline);
-    vkDestroyShaderModule(dev, kvs, nullptr);
-    vkDestroyShaderModule(dev, kfs, nullptr);
-    if (r != VK_SUCCESS) return false;
-
     /* --- smoke pipeline (inside the backend render pass, after the overlay) ---
      * binding 1 is the (density,temp) cell SSBO the raymarch trilerps from
      * (v2: GPU sim buffer or CPU-tile mirror — written by pg_write_smoke_sets) */
@@ -863,16 +768,6 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
     }
     {
         VkDescriptorSetLayout layouts[VK_MAX_FRAMES_IN_FLIGHT];
-        for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) layouts[i] = g->spark_dsl;
-        VkDescriptorSetAllocateInfo sa = {
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = g->pool, .descriptorSetCount = VK_MAX_FRAMES_IN_FLIGHT,
-            .pSetLayouts = layouts,
-        };
-        if (vkAllocateDescriptorSets(dev, &sa, g->spark_sets) != VK_SUCCESS) return false;
-    }
-    {
-        VkDescriptorSetLayout layouts[VK_MAX_FRAMES_IN_FLIGHT];
         for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) layouts[i] = g->smoke_dsl;
         VkDescriptorSetAllocateInfo sa = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -903,12 +798,10 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
         if (!pg_buffer(ctx, sizeof(PGpuUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                        &g->ubo_buf[i], &g->ubo_mem[i], &g->ubo_map[i])) return false;
-        if (!pg_buffer(ctx, sizeof(SparkUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                       &g->spark_ubo_buf[i], &g->spark_ubo_mem[i], &g->spark_ubo_map[i])) return false;
         if (!pg_buffer(ctx, sizeof(SmokeUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                        &g->smoke_ubo_buf[i], &g->smoke_ubo_mem[i], &g->smoke_ubo_map[i])) return false;
     }
-    /* mesh sets: UBO + shadow sampler; spark sets: UBO */
+    /* mesh sets: UBO + shadow sampler */
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
         VkDescriptorBufferInfo bi = { g->ubo_buf[i], 0, sizeof(PGpuUBO) };
         VkDescriptorImageInfo sii = { g->shadow_sampler, g->shadow_view,
@@ -922,22 +815,6 @@ static inline bool pg_create_pipelines(PreviewGpu* restrict g, RendererContext* 
               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sii },
         };
         vkUpdateDescriptorSets(dev, 2, ws, 0, nullptr);
-        VkDescriptorBufferInfo kbi = { g->spark_ubo_buf[i], 0, sizeof(SparkUBO) };
-        VkWriteDescriptorSet kws = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->spark_sets[i],
-            .dstBinding = 0, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &kbi,
-        };
-        vkUpdateDescriptorSets(dev, 1, &kws, 0, nullptr);
-    }
-    /* spark quad corners */
-    if (!pg_buffer(ctx, 6 * 2 * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                   &g->quad_buf, &g->quad_mem, &g->quad_map)) return false;
-    {
-        static const float corners[6][2] = {
-            { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { -1, 1 },
-        };
-        memcpy(g->quad_map, corners, sizeof corners);
     }
     return true;
 }
@@ -1100,7 +977,7 @@ static inline bool preview_gpu_init(PreviewGpu* g, RendererContext* ctx, uint32_
     if (!g->ns_ready)
         WOOL_LOG("[wool] NS compute sim unavailable on this device — CPU fallback\n");
     WOOL_LOG("[wool] preview GPU path ready: offscreen %ux%u MSAA x%u, shadow %u^2, "
-             "spark+smoke effect passes, ns compute %s\n", w, h, (unsigned)ctx->msaa_samples,
+             "smoke effect pass, ns compute %s\n", w, h, (unsigned)ctx->msaa_samples,
              g->shadow_size, g->ns_ready ? "on" : "off");
     return true;
 }
@@ -1122,8 +999,8 @@ static inline void preview_gpu_destroy(PreviewGpu* g, RendererContext* ctx) {
     vkDeviceWaitIdle(ctx->device);
     VkDevice dev = ctx->device;
     for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f) {
-        PGMeshBuf* bufs[3] = { &g->world, &g->blast, &g->spark_buf };
-        for (int k = 0; k < 3; ++k) {
+        PGMeshBuf* bufs[1] = { &g->world };
+        for (int k = 0; k < 1; ++k) {
             PGMeshBuf* b = bufs[k];
             if (b->map[f]) vkUnmapMemory(dev, b->mem[f]);
             vkDestroyBuffer(dev, b->buf[f], nullptr);
@@ -1132,16 +1009,10 @@ static inline void preview_gpu_destroy(PreviewGpu* g, RendererContext* ctx) {
         if (g->ubo_map[f]) vkUnmapMemory(dev, g->ubo_mem[f]);
         vkDestroyBuffer(dev, g->ubo_buf[f], nullptr);
         vkFreeMemory(dev, g->ubo_mem[f], nullptr);
-        if (g->spark_ubo_map[f]) vkUnmapMemory(dev, g->spark_ubo_mem[f]);
-        vkDestroyBuffer(dev, g->spark_ubo_buf[f], nullptr);
-        vkFreeMemory(dev, g->spark_ubo_mem[f], nullptr);
         if (g->smoke_ubo_map[f]) vkUnmapMemory(dev, g->smoke_ubo_mem[f]);
         vkDestroyBuffer(dev, g->smoke_ubo_buf[f], nullptr);
         vkFreeMemory(dev, g->smoke_ubo_mem[f], nullptr);
     }
-    if (g->quad_map) vkUnmapMemory(dev, g->quad_mem);
-    vkDestroyBuffer(dev, g->quad_buf, nullptr);
-    vkFreeMemory(dev, g->quad_mem, nullptr);
     pg_destroy_cells(g, ctx);
     nsgpu_destroy(&g->ns);
     vkDestroySampler(dev, g->resolve_sampler, nullptr);
@@ -1167,16 +1038,13 @@ static inline void preview_gpu_destroy(PreviewGpu* g, RendererContext* ctx) {
     vkDestroyPipeline(dev, g->mesh_pipeline, nullptr);
     vkDestroyPipeline(dev, g->shadow_pipeline, nullptr);
     vkDestroyPipeline(dev, g->overlay_pipeline, nullptr);
-    vkDestroyPipeline(dev, g->spark_pipeline, nullptr);
     vkDestroyPipeline(dev, g->smoke_pipeline, nullptr);
     vkDestroyPipelineLayout(dev, g->mesh_layout, nullptr);
     vkDestroyPipelineLayout(dev, g->shadow_layout, nullptr);
     vkDestroyPipelineLayout(dev, g->overlay_layout, nullptr);
-    vkDestroyPipelineLayout(dev, g->spark_layout, nullptr);
     vkDestroyPipelineLayout(dev, g->smoke_layout, nullptr);
     vkDestroyDescriptorSetLayout(dev, g->dsl, nullptr);
     vkDestroyDescriptorSetLayout(dev, g->overlay_dsl, nullptr);
-    vkDestroyDescriptorSetLayout(dev, g->spark_dsl, nullptr);
     vkDestroyDescriptorSetLayout(dev, g->smoke_dsl, nullptr);
     vkDestroyDescriptorPool(dev, g->pool, nullptr);
     memset(g, 0, sizeof(*g));
@@ -1188,9 +1056,9 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
                                      const WoolCam* cam, const WoolLight* light,
                                      const WoolPointLight* points, uint32_t npoints,
                                      const WoolMaterial mats[WOOL_MAT_MAX],
-                                     const WMesh* world, const WMesh* blast, bool blast_on,
+                                     const WMesh* world,
                                      const Effect* fx, const EffectPlay* play,
-                                     const WSpark* sparks, const SmokeTile* smoke,
+                                     const SmokeTile* smoke,
                                      uint32_t vp_node) {
     (void)vp_node;
     if (!g->ok) return;
@@ -1323,43 +1191,7 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
 
     /* --- uploads (revision-gated) --- */
     pg_upload(ctx, &g->world, world, f);
-    if (blast_on) pg_upload(ctx, &g->blast, blast, f);
 
-    /* sparks: upload the spawn set while the effect plays (tiny; the records
-     * are fixed per trigger, so this memcpy is a few KB at most) */
-    g->spark_count = 0;
-    if (play->active && fx->sparks.enabled && sparks && fx->sparks.count > 0) {
-        const uint32_t n = fx->sparks.count;
-        const VkDeviceSize need = (VkDeviceSize)n * sizeof(WSpark);
-        if (g->spark_buf.cap < need) pg_mesh_grow(ctx, &g->spark_buf, need);
-        if (g->spark_buf.cap >= need) {
-            /* size is authored in world units; the billboard expands in pixels,
-             * so scale to pixels here (camRight/camUp are world-per-pixel) */
-            const float px_scale = 24.0f;
-            WSpark* dst = (WSpark*)g->spark_buf.map[f];
-            for (uint32_t i = 0; i < n; ++i) {
-                dst[i] = sparks[i];
-                dst[i].size = sparks[i].size * px_scale;
-            }
-            g->spark_buf.rev[f] = 1;
-            g->spark_count = n;
-        }
-        SparkUBO* sku = (SparkUBO*)g->spark_ubo_map[f];
-        wool_cam_vp(cam, sku->vp);
-        sku->time[0] = play->t;
-        sku->time[1] = fx->sparks.lifetime;
-        sku->time[2] = fx->sparks.gravity;
-        sku->time[3] = 0.0f;
-        sku->col[0] = fx->sparks.r; sku->col[1] = fx->sparks.g;
-        sku->col[2] = fx->sparks.b; sku->col[3] = 1.0f;
-        /* world-space screen-right/up PER PIXEL: U/|U|^2, V/|V|^2 */
-        const float u2 = cam->ux * cam->ux + cam->uy * cam->uy + cam->uz * cam->uz;
-        const float v2 = cam->vx * cam->vx + cam->vy * cam->vy + cam->vz * cam->vz;
-        sku->camRight[0] = cam->ux / u2; sku->camRight[1] = cam->uy / u2;
-        sku->camRight[2] = cam->uz / u2; sku->camRight[3] = 0.0f;
-        sku->camUp[0] = cam->vx / v2; sku->camUp[1] = cam->vy / v2;
-        sku->camUp[2] = cam->vz / v2; sku->camUp[3] = 0.0f;
-    }
 
     /* smoke: pick the cell-SSBO source — the GPU sim's buffer when the NS
      * solver ran on compute this session (zero per-frame upload), else the
@@ -1370,13 +1202,13 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
      * play->active, so the post-lifetime fade-out still draws (the envelope
      * alpha in tint.w fades it to 0) */
     if (smoke && fx->smoke.enabled) {
-        const bool gpu_sim = fx->smoke.solver == WOOL_SOLVER_NS && g->ns_ready &&
-                             g->ns_alloc && g->ns_sim_used && g->ns.n == smoke->n;
+        const bool gpu_sim = g->ns_ready && g->ns_alloc && g->ns_sim_used &&
+                             g->ns.n == smoke->n;
         const int want_src = gpu_sim ? 1 : 2;
         if (want_src != g->smoke_src) {
             /* the bound cell buffer changes — the old one may still be read
              * by the OTHER in-flight frame, so wait for those fences (bounded,
-             * 1 s) before rewriting the descriptor sets (rare: solver/grid
+             * 1 s) before rewriting the descriptor sets (rare: grid-size
              * switch). NEVER wait on slot f here: begin_frame already
              * waited+reset it and it is only re-signaled at end_frame —
              * waiting on it inside the frame deadlocks (the click-hang). On
@@ -1464,10 +1296,6 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             vkCmdBindVertexBuffers(cmd, 0, 1, &g->world.buf[f], &off);
             vkCmdDraw(cmd, world->vert_count, 1, 0, 0);
         }
-        if (blast_on && blast->vert_count && g->blast.cap) {
-            vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast.buf[f], &off);
-            vkCmdDraw(cmd, blast->vert_count, 1, 0, 0);
-        }
     }
     vkCmdEndRenderPass(cmd);
 
@@ -1500,23 +1328,6 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
             vkCmdBindVertexBuffers(cmd, 0, 1, &g->world.buf[f], &off);
             vkCmdDraw(cmd, world->vert_count, 1, 0, 0);
         }
-        if (blast_on && blast->vert_count && g->blast.cap) {
-            vkCmdPushConstants(cmd, g->mesh_layout,
-                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof pc0, pc0);
-            vkCmdBindVertexBuffers(cmd, 0, 1, &g->blast.buf[f], &off);
-            vkCmdDraw(cmd, blast->vert_count, 1, 0, 0);
-        }
-    }
-    /* sparks on top (emissive billboards, depth-tested, no depth write) */
-    if (g->spark_count > 0 && g->spark_buf.cap) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->spark_layout,
-                                0, 1, &g->spark_sets[f], 0, nullptr);
-        const VkDeviceSize offs[2] = { 0, 0 };
-        VkBuffer bufs[2] = { g->spark_buf.buf[f], g->quad_buf };
-        vkCmdBindVertexBuffers(cmd, 0, 2, bufs, offs);
-        vkCmdDraw(cmd, 6, g->spark_count, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
 
