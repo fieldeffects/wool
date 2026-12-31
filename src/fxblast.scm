@@ -44,7 +44,7 @@
       (ui-label-slider blast-id bl-noise-label-uid bl-noise-uid "NOISE" (ui-row 5)
                        ui-slider-w 0.6 0 3 0.1 0.02)
       (ui-label-slider blast-id bl-seed-label-uid bl-seed-uid "SEED" (ui-row 6)
-                       ui-slider-w 20260101 1 9999999 1 0)
+                       ui-slider-w 20260101 1 99999999 1 0)
       (ui-label-slider blast-id bl-stretch-label-uid bl-stretch-uid "STRETCH" (ui-row 7)
                        ui-slider-w 1.8 0.2 4 0.1 0.02)
       (ui-label-slider blast-id bl-r-label-uid bl-r-uid "R" (ui-row 8)

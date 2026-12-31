@@ -217,6 +217,14 @@ typedef struct {
     bool smoke_inited;
     uint64_t smoke_solids_rev;  /* scene_rev the solid mask was built for */
     float sim_acc;              /* fixed-step accumulator (perf pass: 30 Hz) */
+    bool sim_on_gpu;            /* the NS sim is being stepped on GPU compute this
+                                 * session (else the CPU tile holds the state) */
+    double gpu_mass;            /* cached GPU stats read — refreshed once per frame
+                                 * right AFTER renderer_begin_frame's fence wait, so
+                                 * the read is reliable; reading the host-visible
+                                 * stats buffer mid-frame races the compute writes
+                                 * and returned 0 on some frames, which made
+                                 * smoke_alive (and so the smoke pass) flap */
     bool smoke_alive;           /* density > fade threshold: render + keep stepping
                                  * (the fade-out after the emission lifetime) */
     float smoke_alpha;          /* envelope-driven opacity in [0,1]; the smoke pass
@@ -928,15 +936,21 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
         p.dissipation = diss;
 #if defined(WOOL_RENDERER_VULKAN)
         if (ed->use_gpu && preview_gpu_sim_step(&ed->gpu, &ed->renderer, &ed->smoke, &p, &ed->noise)) {
-            ed->smoke_alive = preview_gpu_sim_alive(&ed->gpu);
+            ed->sim_on_gpu = true;
+            /* use the CACHED (post-fence) mass, not a live nsgpu_mass() read —
+             * reading the stats buffer here races the just-queued compute and
+             * intermittently returned 0, flapping smoke_alive -> blink */
+            ed->smoke_alive = ed->gpu_mass > WOOL_SMOKE_FADE_MASS;
             return;
         }
 #endif
+        ed->sim_on_gpu = false;
         { WOOL_ZONE("smoke_step_ns");
         ns_step(&ed->smoke, &p, &ed->noise);
         WOOL_ZONE_END(); }
     } else {
         /* (solver curl): the v1 fake — kept as loom's far-field LOD impostor */
+        ed->sim_on_gpu = false;   /* the CPU tile is the live state */
         const float sc = ed->fx.smoke.scale > 1e-6f ? ed->fx.smoke.scale : 1.0f;
         const float er = (1.0f + br * 0.5f) * sc;
         if (rate > 0.0f)
@@ -952,9 +966,15 @@ static inline void wool_smoke_fixed_step(Wool* restrict ed, float dt) {
 
 /** @brief Current smoke mass — CPU tile, or the GPU sim's readback when the
  *         sim runs on compute (the CPU tile is not stepped on that path). */
+/** @brief Current smoke mass. The GPU readback is used ONLY when the NS sim
+ *         actually runs on the GPU this session — on the GPU path with
+ *         (solver curl) the CPU tile is the one being stepped, and
+ *         preview_gpu_sim_mass() would return 0 there, which made
+ *         smoke_alive flap on every non-stepped frame (the smoke pass was
+ *         skipped at 30 Hz -> visible blinking). */
 static inline double wool_smoke_mass(const Wool* restrict ed) {
 #if defined(WOOL_RENDERER_VULKAN)
-    if (ed->use_gpu) return preview_gpu_sim_mass(&ed->gpu);
+    if (ed->use_gpu && ed->sim_on_gpu) return ed->gpu_mass;   /* cached, post-fence */
 #endif
     return ed->smoke_inited ? smoke_mass(&ed->smoke) : 0.0;
 }
@@ -1178,7 +1198,16 @@ static inline void wool_fx_load(Wool* restrict ed, const char* path) {
     }
     snprintf(ed->effect_name, sizeof ed->effect_name, "%s", ed->fx.name);
     WOOL_ERR("[wool] loaded effect <- %s (name %s)\n", path, ed->fx.name);
-    #define WOOL_SET(e, v) do { if (e) { (e)->value[CP_COARSE] = (v); (e)->value[CP_FINE] = 0.0f; (e)->repaint = true; } } while (0)
+    /* clamp into the widget's declared range so a loaded key can never push
+     * the grip outside the slider track (e.g. perturb-seed > old range max) */
+    #define WOOL_SET(e, v) do { if (e) { \
+        float wv_ = (v); \
+        if ((e)->type == ST_SLIDER && (e)->extension) { \
+            const Slider* wsl_ = (const Slider*)(e)->extension; \
+            if (wv_ < wsl_->range[0]) wv_ = wsl_->range[0]; \
+            if (wv_ > wsl_->range[1]) wv_ = wsl_->range[1]; \
+        } \
+        (e)->value[CP_COARSE] = wv_; (e)->value[CP_FINE] = 0.0f; (e)->repaint = true; } } while (0)
     WOOL_SET(ed->lt_en, ed->fx.light.enabled ? 1.0f : 0.0f);
     WOOL_SET(ed->lt_r, ed->fx.light.r);
     WOOL_SET(ed->lt_g, ed->fx.light.g);

@@ -12,7 +12,9 @@
  * Debug hooks (env): WOOL_WIN=WxH, WOOL_LOG=<path>, WOOL_PROFILE=1,
  *   WOOL_TEST_QUIT_AT=<frame>, WOOL_DUMP_FRAME=<path>, WOOL_MESH_SW=1,
  *   WOOL_LOAD=<effect.scm>, WOOL_TRIGGER_AT=<sx,sy> (screen point, frame 5),
- *   WOOL_EFFECT=<name> (save/load file name under <exe>/effects/).
+ *   WOOL_EFFECT=<name> (save/load file name under <exe>/effects/),
+ *   WOOL_SMOKE_TRACE=1 (per-frame smoke alive/on/mass line in the log),
+ *   WOOL_HOVER_AT=<frame>:<x>,<y> (synthetic mouse-move from that frame on).
  */
 #pragma once
 
@@ -209,6 +211,22 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 }
             }
         }
+        if (getenv("WOOL_SMOKE_TRACE")) {
+            static const char* ha = nullptr;
+            if (!ha) ha = getenv("WOOL_HOVER_AT");
+            if (ha) {   /* WOOL_HOVER_AT=<frame>:<x>,<y> — test hook: pretend the mouse moved */
+                int hf = 0, hx = 0, hy = 0;
+                if (sscanf(ha, "%d:%d,%d", &hf, &hx, &hy) == 3 && frame_no >= hf)
+                    wool_cursor_at(&ed, (hx + frame_no) % 900 + 50, hy);
+            }
+            int t_on = -1, t_src = -1;
+#if defined(WOOL_RENDERER_VULKAN)
+            if (ed.use_gpu) { t_on = (int)ed.gpu.smoke_on; t_src = ed.gpu.smoke_src; }
+#endif
+            WOOL_LOG("[trace] f=%d active=%d alive=%d alpha=%.3f mass=%.2f smoke_on=%d src=%d\n",
+                     frame_no, (int)ed.play.active, (int)ed.smoke_alive, ed.smoke_alpha,
+                     wool_smoke_mass(&ed), t_on, t_src);
+        }
         const bool active = ed.input_dirty || ed.field->repaint || ed.play.active || ed.smoke_alive;
         ed.input_dirty = false;
         if (!active) {
@@ -248,6 +266,15 @@ static inline int wool_run(uint32_t w, uint32_t h) {
                 wool_apply_pending_resize(&ed);
                 continue;
             }
+#if defined(WOOL_RENDERER_VULKAN)
+            /* begin_frame waited on this slot's fence -> all GPU work from
+             * FRAMES_IN_FLIGHT frames ago is complete, so the stats-buffer read
+             * is now reliable (mid-frame reads race the compute writes and
+             * intermittently see 0 -> smoke_alive flapped -> smoke blinked).
+             * Cache it here; wool_smoke_mass() consumes the cache. */
+            if (ed.use_gpu && ed.sim_on_gpu)
+                ed.gpu_mass = preview_gpu_sim_mass(&ed.gpu);
+#endif
         }
         if (scene) {
             WOOL_ZONE("upload_dirty");
@@ -608,7 +635,7 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
     CHECK(ed.smoke_inited && smoke_mass(&ed.smoke) >= 0.0, "smoke tile ran (mass %.1f)",
           ed.smoke_inited ? smoke_mass(&ed.smoke) : -1.0);
     CHECK(!ed.play.active, "effect expired after its lifetime");
-    CHECK(marker_px > 0, "origin marker drawn at the trigger point while playing (%llu px)",
+    CHECK(marker_px == 0, "origin marker removed — no teal diamond at the blast position while playing (%llu px)",
           (unsigned long long)marker_px);
     CHECK(alpha30 > 0.3f, "envelope alpha > 0 while the smoke plays (%.3f at frame 30)", alpha30);
     CHECK(ed.smoke_alpha <= 0.001f, "envelope alpha fades to 0.0 at the lifetime end (%.4f)",
@@ -626,8 +653,8 @@ static inline int wool_headless(uint32_t w, uint32_t h) {
               m0, m1, guard);
     }
 
-    /* the marker must be ERASED once the effect expired (regression: it used
-     * to persist on the TL layer forever after a click-trigger) */
+    /* the origin marker is gone entirely — no teal pixels may remain after
+     * the effect expired (regression: it used to persist on the TL layer) */
     {
         ed.field->repaint = true;
         field_new_frame(ed.field);

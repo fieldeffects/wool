@@ -51,7 +51,7 @@
       (ui-ribbon-label-slider sparks-id sp-size-label-uid sp-size-uid "SIZE" (ui-row 8)
                        ui-slider-w 0.35 0.05 2 0.05 0.01)
       (ui-label-slider sparks-id sp-seed-label-uid sp-seed-uid "SEED" (ui-row 9)
-                       ui-slider-w 777 1 9999999 1 0)
+                       ui-slider-w 777 1 99999999 1 0)
       (ui-label-slider sparks-id sp-r-label-uid sp-r-uid "R" (ui-row 10)
                        ui-slider-w 1.0 0 1 0.05 0.01)
       (ui-label-slider sparks-id sp-g-label-uid sp-g-uid "G" (ui-row 11)

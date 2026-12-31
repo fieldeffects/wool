@@ -47,7 +47,7 @@
       (list (ui-text scene-id sc-title-uid "SCENE" ui-pad (ui-row 0) sc-title-w))
       ;; SEED — deterministic scene seed (tunes a parameter -> grip)
       (ui-label-slider scene-id sc-seed-label-uid sc-seed-uid "SEED" (ui-row 1)
-                       ui-slider-w 20260101 1 9999999 1 0)
+                       ui-slider-w 20260101 1 99999999 1 0)
       (ui-button scene-id sc-regen-uid sc-regen-cap-uid "REGEN" sc-b0-x (ui-row 2) sc-btn-w)
       (ui-button scene-id sc-trig-uid sc-trig-cap-uid "TRIGGER" sc-b1-x (ui-row 2) sc-btn-w)
       (ui-button scene-id sc-save-uid sc-save-cap-uid "SAVE" sc-b0-x (ui-row 3) sc-btn-w)

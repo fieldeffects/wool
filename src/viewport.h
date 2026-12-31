@@ -277,6 +277,9 @@ static inline void wool_viewport_draw(Entity* restrict entity) {
         field_draw_ltrb_f(hlayer, &old, 0);
         ext->hover_px_valid = false;
     }
+    /* NOTE: no effect-origin marker is drawn — the teal diamond at the blast's
+     * initial position was removed on request (it read as a stray rectangle
+     * over the scene). The hover cross below is the only TL marker. */
     if (ext->org_px_valid) {
         const ltrb32u old = { ext->org_px_l, ext->org_px_t, ext->org_px_r, ext->org_px_b };
         field_draw_ltrb_f(hlayer, &old, 0);
@@ -312,37 +315,9 @@ static inline void wool_viewport_draw(Entity* restrict entity) {
         ext->hover_px_b = (uint32_t)hb;
         ext->hover_px_valid = true;
     }
-    if (ext->org_valid) {
-        /* diamond at the effect origin */
-        const float ox = ext->org_x, oy = ext->org_y, oz = ext->org_z;
-        const float r = 1.2f;
-        const float p[5][3] = {
-            { ox - r, oy, oz }, { ox, oy - r, oz }, { ox + r, oy, oz },
-            { ox, oy + r, oz }, { ox - r, oy, oz },
-        };
-        float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
-        for (int i = 0; i < 4; ++i) {
-            float x0, y0, x1, y1;
-            wool_viewport_project_t(&vt, p[i][0], p[i][1], p[i][2], &x0, &y0);
-            wool_viewport_project_t(&vt, p[i + 1][0], p[i + 1][1], p[i + 1][2], &x1, &y1);
-            wool_viewport_draw_line(hlayer, b, x0, y0, x1, y1, vp_col_marker);
-            if (fminf(x0, x1) < minx) minx = fminf(x0, x1);
-            if (fminf(y0, y1) < miny) miny = fminf(y0, y1);
-            if (fmaxf(x0, x1) > maxx) maxx = fmaxf(x0, x1);
-            if (fmaxf(y0, y1) > maxy) maxy = fmaxf(y0, y1);
-        }
-        int hl = (int)floorf(minx) - 1, ht = (int)floorf(miny) - 1;
-        int hr = (int)ceilf(maxx) + 1, hb = (int)ceilf(maxy) + 1;
-        if (hl < 0) hl = 0;
-        if (ht < 0) ht = 0;
-        if (hr >= (int)field->width)  hr = (int)field->width - 1;
-        if (hb >= (int)field->height) hb = (int)field->height - 1;
-        ext->org_px_l = (uint32_t)hl;
-        ext->org_px_t = (uint32_t)ht;
-        ext->org_px_r = (uint32_t)hr;
-        ext->org_px_b = (uint32_t)hb;
-        ext->org_px_valid = true;
-    }
+    /* the effect-origin diamond is intentionally NOT drawn (removed on
+     * request — see the note at the erase site above) */
+    (void)ext->org_valid; (void)ext->org_x; (void)ext->org_y; (void)ext->org_z;
     WOOL_ZONE_END(); }
 
     if (full) {

@@ -1203,20 +1203,31 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
      *     recording now, so the compute passes go here, before the render
      *     passes of this same command buffer) --- */
     if (g->ns_ready && g->ns_alloc && (g->ns_pending_n > 0 || g->ns_reset_pending)) {
+        /* Cross-frame WAR guard: this frame's compute WRITES the sim SSBOs
+         * that the PREVIOUS frame's smoke pass may still be reading (2 frames
+         * in flight; queue submissions may overlap and the in-frame barrier
+         * cannot order across submissions). Wait (bounded) for the other
+         * slot's fence before recording the writes; on timeout DEFER the
+         * steps to the next frame — the smoke pass then reads the older,
+         * still-valid state, so the sim lags a frame instead of tearing. */
+        if (pg_wait_frames_except(ctx, f, 1000000000ull) == VK_SUCCESS) {
 #if defined(WOOL_PERF)
-        const double nr0 = ns_now_ms();
+            const double nr0 = ns_now_ms();
 #endif
-        if (g->ns_reset_pending) {
-            nsgpu_record_reset(&g->ns, cmd, &g->ns_reset_params);
-            g->ns_reset_pending = false;
+            if (g->ns_reset_pending) {
+                nsgpu_record_reset(&g->ns, cmd, &g->ns_reset_params);
+                g->ns_reset_pending = false;
+            }
+            for (int si = 0; si < g->ns_pending_n; ++si)
+                nsgpu_record_step(&g->ns, cmd, &g->ns_pending[si]);
+            g->ns_pending_n = 0;
+#if defined(WOOL_PERF)
+            g->ns_record_ms = ns_now_ms() - nr0;
+            WOOL_PERF_LOG("[perf] smoke_gpu_record %.3f ms (host dispatch recording)", g->ns_record_ms);
+#endif
+        } else {
+            WOOL_LOG("[wool] NS sim steps deferred (previous frame still in flight) — reading last state\n");
         }
-        for (int si = 0; si < g->ns_pending_n; ++si)
-            nsgpu_record_step(&g->ns, cmd, &g->ns_pending[si]);
-        g->ns_pending_n = 0;
-#if defined(WOOL_PERF)
-        g->ns_record_ms = ns_now_ms() - nr0;
-        WOOL_PERF_LOG("[perf] smoke_gpu_record %.3f ms (host dispatch recording)", g->ns_record_ms);
-#endif
     } else {
         g->ns_pending_n = 0;
     }
@@ -1385,7 +1396,11 @@ static inline void preview_gpu_frame(PreviewGpu* g, RendererContext* ctx,
                 else g->smoke_src = 0;
             }
         }
-        if (g->smoke_src == 2) pg_upload_cells(g, ctx, smoke, f);
+        /* same cross-frame WAR guard as the NS steps above: the transfer write
+         * to rc_buf must not overlap the previous frame's smoke-pass reads */
+        if (g->smoke_src == 2 && smoke->rev != g->rc_rev &&
+            pg_wait_frames_except(ctx, f, 1000000000ull) == VK_SUCCESS)
+            pg_upload_cells(g, ctx, smoke, f);
         if (g->smoke_src != 0 && g->smoke_cell_buf) {
             g->smoke_on = true;
             SmokeUBO* mu = (SmokeUBO*)g->smoke_ubo_map[f];
